@@ -3,6 +3,7 @@ import { resolveCollisionScope } from "../../utils/nodeCollisions";
 import { cleanEventsForDeletedStates } from "../../utils/transitionDeletion";
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
 import { createEditorNodeIndex } from "../../utils/editorGraph";
+import { withoutDeletedSkillDeclarations } from "../../utils/slotDeletion.js";
 import {
   findParallelLaneSkillConflicts,
   describeParallelLaneSkillConflict,
@@ -79,6 +80,8 @@ export function useNodeDrag({
   setHoveredEditorEdgeId,
   screenToFlowPosition,
   getNodes,
+  getDocumentSnapshot,
+  checkSlotConnection,
   flushPendingNodeChanges,
   syncStatePosition,
   syncStateEditorPositions,
@@ -373,14 +376,17 @@ export function useNodeDrag({
               .filter((sourceId) => sourceId && !idsToDelete.has(sourceId)),
           ),
         );
+        const currentManualSlots = getDocumentSnapshot?.()?.manualSlots || [];
+        const cleanedManualSlots = withoutDeletedSkillDeclarations(currentManualSlots, currentNodes, idsToDelete);
         const removedSemanticNodes = currentNodes.filter(
           (candidate) =>
             idsToDelete.has(candidate.id) && !candidate.data?.isSkillClone && !candidate.data?.isStateClone,
         );
-        const refreshSlots = removedSemanticNodes.some(
+        const refreshSlots = cleanedManualSlots !== currentManualSlots || removedSemanticNodes.some(
           (candidate) =>
             (candidate.data?.inSlots || []).some((slot) => slot?.path) ||
-            (candidate.data?.outSlots || []).some((slot) => slot?.path),
+            (candidate.data?.outSlots || []).some((slot) => slot?.path) ||
+            (candidate.data?.inheritedSlots || []).some((slot) => slot?.path),
         );
         // Delete state nodes, their semantic transitions and orphaned slot
         // references in one transaction. No nested React state updater.
@@ -422,10 +428,12 @@ export function useNodeDrag({
               edges: nextEdges,
               slotEdges: nextSlotEdges,
               slotNodes: currentSlotNodes.filter((slotNode) => connectedNodeIds.has(slotNode.id)),
+              manualSlots: cleanedManualSlots,
             };
           },
         );
 
+        if (refreshSlots) checkSlotConnection?.();
         setSelectedNodeId((id) => (idsToDelete.has(id) ? null : id));
 
         void syncRemovedStates?.([...idsToDelete], {
@@ -886,6 +894,8 @@ export function useNodeDrag({
     [
       activeMode,
       getNodes,
+      getDocumentSnapshot,
+      checkSlotConnection,
       flushPendingNodeChanges,
       screenToFlowPosition,
       setNodes,

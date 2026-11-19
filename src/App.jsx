@@ -631,6 +631,8 @@ function AppContent() {
     setHoveredEditorEdgeId,
     screenToFlowPosition,
     getNodes,
+    getDocumentSnapshot,
+    checkSlotConnection,
     flushPendingNodeChanges,
     syncStatePosition: rustWorkflowDocument.syncStatePosition,
     syncStateEditorPositions: rustWorkflowDocument.syncStateEditorPositions,

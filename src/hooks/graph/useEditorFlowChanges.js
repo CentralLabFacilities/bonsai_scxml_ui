@@ -13,6 +13,7 @@ import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions } from ".
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
 import { getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath } from "../../utils/editorGraph";
 import { PARALLEL_BOTTOM_PADDING, PARALLEL_HEADER_HEIGHT } from "../../utils/editorGeometry";
+import { withoutDeletedSkillDeclarations } from "../../utils/slotDeletion.js";
 
 /**
  * Owns the React Flow change pipeline that bridges visual graph changes back
@@ -150,6 +151,11 @@ export function useEditorFlowChanges({
             });
           }
 
+          const cleanedManualSlots = withoutDeletedSkillDeclarations(
+            live.manualSlots || [],
+            currentNodes,
+            removedNodeIds,
+          );
           const nonRemovalChanges = graphChanges.filter((change) => change.type !== "remove");
           const effectiveGraphChanges = [
             ...nonRemovalChanges,
@@ -253,7 +259,7 @@ export function useEditorFlowChanges({
               ];
               return !sources.some((id) => removedNodeIds.has(id));
             });
-            return { nodes: nextNodes, edges: nextEdges };
+            return { nodes: nextNodes, edges: nextEdges, manualSlots: cleanedManualSlots };
           });
 
           if (removedNodeIds.size > 0) {
@@ -278,7 +284,7 @@ export function useEditorFlowChanges({
             const removedSemanticNodes = removedNodes.filter(
               (node) => !node.data?.isSkillClone && !node.data?.isStateClone,
             );
-            const refreshSlots = removedSemanticNodes.some(
+            const refreshSlots = cleanedManualSlots !== live.manualSlots || removedSemanticNodes.some(
               (node) =>
                 (node.data?.inSlots || []).some((slot) => slot?.path) ||
                 (node.data?.outSlots || []).some((slot) => slot?.path) ||
