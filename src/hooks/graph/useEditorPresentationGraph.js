@@ -414,18 +414,38 @@ export function useEditorPresentationGraph({
           .map((event) => `${event.id}:${event.name}:${event.sourceNodeId}:${event.transitionHandleId}:${event.target}`)
           .join("\u001f");
 
+        // Only a skill/sub-SM with actual slot handles needs connection-drag
+        // feedback. Sending the drag object to empty skills, containers and
+        // visual references used to rebuild every React Flow node on each
+        // connection start/end, even though those nodes cannot participate.
+        const hasSlotHandles =
+          slotConnectionDrag && ((n.type === "custom" && !n.data?.isSkillClone) || n.type === "submachine")
+            ? ["inSlots", "outSlots", ...(n.type === "submachine" ? ["inheritedSlots"] : [])].some((field) =>
+                (n.data?.[field] || []).some(
+                  (slot) =>
+                    !slot?.definitionMissing &&
+                    String(slot?.key || (field === "inheritedSlots" && slot?.path) || "").trim(),
+                ),
+              )
+            : false;
+        const effectiveSlotConnectionDrag = hasSlotHandles ? slotConnectionDrag : null;
+        // A resize changes expandParent only for nodes with a parent. Cache
+        // that resulting presentation flag rather than the resize ID itself,
+        // so unrelated root nodes and structural lane frames retain identity.
+        const forceNoExpandParent = Boolean(n.type === "parallelLane" || (resizingContainerId && n.parentId));
+
         const cached = previousCache.get(n.id);
         const canReuse = Boolean(
           cached &&
           cached.sourceNode === n &&
           cached.hidden === hidden &&
-          cached.resizingContainerId === resizingContainerId &&
+          cached.forceNoExpandParent === forceNoExpandParent &&
           cached.outgoingTransitionSignature === outgoingTransitionSignature &&
           cached.unexposedTransitionSignature === unexposedTransitionSignature &&
           cached.collapsedTransitionSignature === collapsedTransitionSignature &&
           cached.reconnectIncomingEdgeId === reconnectIncomingEdgeId &&
           cached.activeMode === activeMode &&
-          cached.slotConnectionDrag === slotConnectionDrag &&
+          cached.slotConnectionDrag === effectiveSlotConnectionDrag &&
           cached.parameterValueVariables === (n.type === "custom" ? parameterValueVariables : null),
         );
 
@@ -453,7 +473,7 @@ export function useEditorPresentationGraph({
             : {}),
           onOpenSlot,
           onOpenTransition,
-          slotConnectionDrag,
+          slotConnectionDrag: effectiveSlotConnectionDrag,
           onToggleCollapse,
           onContainerResizeStart: forwardResizeStart,
           onContainerResizeEnd: forwardResizeEnd,
@@ -481,7 +501,7 @@ export function useEditorPresentationGraph({
           // React Flow's expandParent is useful for a node drag, but it
           // fights against manually shrinking an enclosing container.
           // Lane frames are managed exclusively by our layout code.
-          ...(n.type === "parallelLane" || (resizingContainerId && n.parentId) ? { expandParent: false } : {}),
+          ...(forceNoExpandParent ? { expandParent: false } : {}),
           // Existing documents may still contain extent="parent" on
           // structural lane frames. Strip it before React Flow sees the
           // nodes, even before graph maintenance has normalized them.
@@ -499,13 +519,13 @@ export function useEditorPresentationGraph({
         nextCache.set(n.id, {
           sourceNode: n,
           hidden,
-          resizingContainerId,
+          forceNoExpandParent,
           outgoingTransitionSignature,
           unexposedTransitionSignature,
           collapsedTransitionSignature,
           reconnectIncomingEdgeId,
           activeMode,
-          slotConnectionDrag,
+          slotConnectionDrag: effectiveSlotConnectionDrag,
           parameterValueVariables: n.type === "custom" ? parameterValueVariables : null,
           value,
         });

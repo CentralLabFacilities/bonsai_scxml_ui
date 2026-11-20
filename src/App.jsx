@@ -1184,6 +1184,7 @@ function AppContent() {
     onHoverTransitionBadge: hoverTransitionBadge,
     hoveredSlotAccessNodeId,
     semanticNodes: displaySemanticNodes,
+    semanticSlotNodes,
     semanticChildrenByParent,
     nodes: displayNodes,
     childIdsByParent,

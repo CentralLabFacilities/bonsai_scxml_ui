@@ -618,6 +618,76 @@ export default function EditorCanvas({
     [],
   );
 
+  // React Flow stores callback props internally. Avoid replacing its gesture
+  // handlers on every unrelated editor/panel update (and on drag frames).
+  // The captured dependencies are limited to the behavior each callback uses.
+  const handleFlowNodesChange = useCallback(
+    (changes) => {
+      // Measurements of temporarily expanded runtime nodes are visual-only.
+      const edits = runtimeExpansionActive
+        ? changes.filter((change) => change.type !== "dimensions")
+        : changes;
+      if (edits.length) handleNodesChange(edits);
+    },
+    [runtimeExpansionActive, handleNodesChange],
+  );
+  const handleFlowEdgeContextMenu = useCallback(
+    (event, edge) => handleContextMenuOpen(event, null, edge),
+    [handleContextMenuOpen],
+  );
+  const handleFlowNodeContextMenu = useCallback(
+    (event, node) => handleContextMenuOpen(event, node),
+    [handleContextMenuOpen],
+  );
+  const handleFlowPaneContextMenu = useCallback(
+    (event) => handleContextMenuOpen(event),
+    [handleContextMenuOpen],
+  );
+  const closeCanvasContextMenu = useCallback(() => setContextMenu(null), [setContextMenu]);
+  const handleFlowNodeDragStart = useCallback(
+    (event, node, draggedNodes) => {
+      // Preserve the selected node's hover context throughout the gesture.
+      applyFastNodeHover(event, node);
+      dragHoverLockedRef.current = true;
+      fastHoverObserverRef.current?.disconnect();
+      fastHoverObserverRef.current = null;
+      beginDragTrace(event, node, { documentKey, nodes: visibleNodes.length, edges: visibleEdges.length });
+      traceDragComputation("handler:onNodeDragStart", () => handleNodeDragStart(event, node, draggedNodes));
+    },
+    [applyFastNodeHover, documentKey, visibleNodes.length, visibleEdges.length, handleNodeDragStart],
+  );
+  const handleFlowNodeDrag = useCallback(
+    (event, node, draggedNodes) => {
+      traceDragMovement(node);
+      traceDragComputation("handler:onNodeDrag", () => handleNodeDrag(event, node, draggedNodes));
+    },
+    [handleNodeDrag],
+  );
+  const handleFlowNodeDragStop = useCallback(
+    (event, node, draggedNodes) => {
+      traceDragEvent("drag:stop-handler:start");
+      try {
+        traceDragComputation("handler:onNodeDragStop", () => handleNodeDragStop(event, node, draggedNodes));
+      } finally {
+        releaseDragHover(event);
+        traceDragEvent("drag:stop-handler:return");
+        endDragTrace(node);
+      }
+    },
+    [handleNodeDragStop, releaseDragHover],
+  );
+  const handleFlowMove = useCallback(
+    (_, viewport) => updateSlotTypeZoom(viewport.zoom, movingFlowElementRef.current),
+    [updateSlotTypeZoom],
+  );
+  const handleFlowInit = useCallback(
+    (instance) => {
+      traceDragEvent("flow:init");
+      updateSlotTypeZoom(instance.getZoom());
+    },
+    [updateSlotTypeZoom],
+  );
+
   if (activeMode === "code") {
     return (
       <CodeView
@@ -673,7 +743,7 @@ export default function EditorCanvas({
         activeMode={activeMode}
         hasGraphClipboard={hasGraphClipboard}
         handleSelectAction={handleSelectAction}
-        onClose={() => setContextMenu(null)}
+        onClose={closeCanvasContextMenu}
       />
 
       <Profiler id="BonsaiCanvas" onRender={handleCanvasProfile}>
@@ -701,14 +771,7 @@ export default function EditorCanvas({
               // including nodes outside the provisional viewport. Resume
               // ordinary large-graph culling after that one initial fit.
               onlyRenderVisibleElements={useViewportCulling && (!canvasPlacement.fitOptions || canvasPlacementReady)}
-              onNodesChange={(changes) => {
-                // Synthetic React Flow measurements of an expanded live
-                // presentation must never leak into the saved graph.
-                const edits = runtimeExpansionActive
-                  ? changes.filter((change) => change.type !== "dimensions")
-                  : changes;
-                if (edits.length) handleNodesChange(edits);
-              }}
+              onNodesChange={handleFlowNodesChange}
               onEdgesChange={handleVisibleEdgesChange}
               onSelectionChange={onSelectionChange}
               onConnect={onConnect}
@@ -723,7 +786,7 @@ export default function EditorCanvas({
               connectionLineComponent={EditorConnectionLine}
               onEdgeClick={handleEdgeClick}
               onEdgeDoubleClick={handleEdgeDoubleClick}
-              onEdgeContextMenu={(event, edge) => handleContextMenuOpen(event, null, edge)}
+              onEdgeContextMenu={handleFlowEdgeContextMenu}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               onNodeClick={handleNodeClick}
@@ -733,8 +796,8 @@ export default function EditorCanvas({
               onEdgeMouseLeave={clearFastHover}
               onPointerLeave={clearFastHover}
               onPaneClick={handlePaneClick}
-              onPaneContextMenu={(event) => handleContextMenuOpen(event)}
-              onNodeContextMenu={(event, node) => handleContextMenuOpen(event, node)}
+              onPaneContextMenu={handleFlowPaneContextMenu}
+              onNodeContextMenu={handleFlowNodeContextMenu}
               multiSelectionKeyCode={["Shift", "Control", "Meta"]}
               // Left-drag is reserved for box selection. Pan the viewport
               // with either the middle or right mouse button.
@@ -749,37 +812,13 @@ export default function EditorCanvas({
               deleteKeyCode={["Delete"]}
               minZoom={0.08}
               onNodeDoubleClick={handleNodeDoubleClick}
-              onNodeDragStart={(event, node, draggedNodes) => {
-                // Capture the picked node's context once, then hold it
-                // steady even when the cursor crosses empty canvas.
-                applyFastNodeHover(event, node);
-                dragHoverLockedRef.current = true;
-                fastHoverObserverRef.current?.disconnect();
-                fastHoverObserverRef.current = null;
-                beginDragTrace(event, node, { documentKey, nodes: visibleNodes.length, edges: visibleEdges.length });
-                traceDragComputation("handler:onNodeDragStart", () => handleNodeDragStart(event, node, draggedNodes));
-              }}
-              onNodeDrag={(event, node, draggedNodes) => {
-                traceDragMovement(node);
-                traceDragComputation("handler:onNodeDrag", () => handleNodeDrag(event, node, draggedNodes));
-              }}
-              onNodeDragStop={(event, node, draggedNodes) => {
-                traceDragEvent("drag:stop-handler:start");
-                try {
-                  traceDragComputation("handler:onNodeDragStop", () => handleNodeDragStop(event, node, draggedNodes));
-                } finally {
-                  releaseDragHover(event);
-                  traceDragEvent("drag:stop-handler:return");
-                  endDragTrace(node);
-                }
-              }}
+              onNodeDragStart={handleFlowNodeDragStart}
+              onNodeDrag={handleFlowNodeDrag}
+              onNodeDragStop={handleFlowNodeDragStop}
               onMoveStart={handleViewportMoveStart}
-              onMove={(_, viewport) => updateSlotTypeZoom(viewport.zoom, movingFlowElementRef.current)}
+              onMove={handleFlowMove}
               onMoveEnd={handleViewportMoveEnd}
-              onInit={(instance) => {
-                traceDragEvent("flow:init");
-                updateSlotTypeZoom(instance.getZoom());
-              }}
+              onInit={handleFlowInit}
             >
               <FlowLifecycleProbe />
               <CanvasViewportPlacement

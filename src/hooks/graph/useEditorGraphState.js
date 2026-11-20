@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyEdgeChanges, applyNodeChanges } from "@xyflow/react";
-import { applyGraphTransaction } from "../../utils/graphTransaction.js";
 import { followParallelResizeGesture, reconcileMeasuredParallelLanes } from "../../utils/containerState.js";
 import { isLiveGeometryBatch, collectLiveGeometry } from "../../utils/dragPositionBatch.js";
 import { traceResizeNodeChanges, traceResizeNodeMutation } from "../../utils/resizeDiagnostics.js";
+
+// Keep the sole document transaction primitive next to the document state
+// it updates. There is no second caller that warrants a standalone utility.
+function applyGraphTransaction(currentDocument, updater) {
+  const patch = typeof updater === "function" ? updater(currentDocument) : updater;
+  if (!patch) return currentDocument;
+  if (Object.keys(patch).every((field) => Object.is(currentDocument[field], patch[field]))) return currentDocument;
+  return { ...currentDocument, ...patch };
+}
 
 const createStatePrefixDeclaration = () => [{ id: "#_STATE_PREFIX", expr: "'de.unibi.citec.clf.bonsai.skills.'" }];
 

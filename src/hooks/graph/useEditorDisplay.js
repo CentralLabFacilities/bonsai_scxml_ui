@@ -217,6 +217,7 @@ export function useEditorDisplay({
   onHoverTransitionBadge,
   hoveredSlotAccessNodeId,
   semanticNodes,
+  semanticSlotNodes,
   semanticChildrenByParent,
   nodes,
   childIdsByParent,
@@ -272,10 +273,10 @@ export function useEditorDisplay({
 
   const cloneGroupByNodeId = useMemo(() => {
     // Clone/reference relationships are semantic and do not depend on live
-    // x/y positions. semanticNodes stays stable while React Flow drags a
-    // node, preventing this complete clone-group index from rebuilding on
-    // every pointer frame.
-    const visualNodes = [...(semanticNodes || []), ...(injectedSlotNodes || [])];
+    // x/y positions or connection-drag feedback. Both snapshots intentionally
+    // omit presentation-only props, unlike injectedSlotNodes, which changes
+    // for every slot on each connection start/end.
+    const visualNodes = [...(semanticNodes || []), ...(semanticSlotNodes || [])];
     const visualNodeById = new Map(visualNodes.map((node) => [node.id, node]));
     const groupsByOriginalId = new Map();
 
@@ -314,7 +315,7 @@ export function useEditorDisplay({
     });
 
     return groups;
-  }, [semanticNodes, injectedSlotNodes]);
+  }, [semanticNodes, semanticSlotNodes]);
 
   const selectedVisualNodeIdSet = useMemo(() => {
     const ids = new Set(selectedNodeIdSet);

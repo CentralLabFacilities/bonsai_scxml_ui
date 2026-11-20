@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { normalizeContainerAutoExpansion } from "../../utils/editorGeometry.js";
 import { isEditorCloneNode } from "../../utils/editorClones.js";
 
@@ -77,22 +77,33 @@ export function useEditorGraphMaintenance({
     });
   }, [semanticNodes, isDraggingNode, setNodes]);
 
+  // Clone ownership only changes when the semantic graph changes. Previously
+  // selecting *any* node reran a full clone synchronization transaction,
+  // even for graphs with no visual clones at all.
+  const cloneIntegrity = useMemo(() => {
+    const nodeIds = new Set(semanticNodes.map((node) => node.id));
+    const danglingCloneIds = new Set();
+    let hasClones = false;
+    semanticNodes.forEach((node) => {
+      if (!isEditorCloneNode(node)) return;
+      hasClones = true;
+      if (!node.data?.cloneOfNodeId || !nodeIds.has(node.data.cloneOfNodeId)) {
+        danglingCloneIds.add(node.id);
+      }
+    });
+    return { danglingCloneIds, hasClones };
+  }, [semanticNodes]);
+
+  // Changing the selection must not rescan or republish the workflow graph.
   useEffect(() => {
-    if (isDraggingNode) return;
-
-    const semanticNodeIds = new Set(semanticNodes.map((node) => node.id));
-    const danglingCloneIds = new Set(
-      semanticNodes
-        .filter(
-          (node) =>
-            isEditorCloneNode(node) && (!node.data?.cloneOfNodeId || !semanticNodeIds.has(node.data.cloneOfNodeId)),
-        )
-        .map((node) => node.id),
-    );
-
-    if (danglingCloneIds.has(selectedNodeId)) {
+    if (!isDraggingNode && cloneIntegrity.danglingCloneIds.has(selectedNodeId)) {
       setSelectedNodeId(null);
     }
+  }, [cloneIntegrity, isDraggingNode, selectedNodeId, setSelectedNodeId]);
+
+  useEffect(() => {
+    if (isDraggingNode || !cloneIntegrity.hasClones) return;
+    const { danglingCloneIds } = cloneIntegrity;
 
     updateGraph(({ nodes: currentNodes, edges: currentEdges }) => {
       const byId = new Map(currentNodes.map((node) => [node.id, node]));
@@ -144,7 +155,7 @@ export function useEditorGraphMaintenance({
       if (!changed && edges === currentEdges) return null;
       return { nodes: changed ? nextNodes : currentNodes, edges };
     });
-  }, [semanticNodes, isDraggingNode, selectedNodeId, setNodes, updateGraph, setSelectedNodeId]);
+  }, [cloneIntegrity, isDraggingNode, updateGraph]);
 
   return semanticNodes;
 }
