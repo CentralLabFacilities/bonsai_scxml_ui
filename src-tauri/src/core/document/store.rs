@@ -902,6 +902,124 @@ mod tests {
     }
 
     #[test]
+    fn slot_snapshot_patches_only_changed_skills_and_definitions() {
+        let store = WorkflowDocumentStore::default();
+        assert_eq!(store.replace(sample_workflow()).unwrap(), 1);
+
+        let state_a = StateSlotsCommandDto {
+            state_id: "a".into(),
+            state_name: "A".into(),
+            input_slots: vec![EditorExportSlotDto {
+                key: "Model".into(),
+                path: "/target/example".into(),
+                ..EditorExportSlotDto::default()
+            }],
+            output_slots: vec![],
+        };
+        let state_b = StateSlotsCommandDto {
+            state_id: "b".into(),
+            state_name: "B".into(),
+            input_slots: vec![],
+            output_slots: vec![],
+        };
+        let definition = crate::core::model::SlotDefinitionDto {
+            xpath: "/target/example".into(),
+            positions: vec![EditorPositionDto {
+                x: 10.0,
+                y: 20.0,
+                ..EditorPositionDto::default()
+            }],
+            ..crate::core::model::SlotDefinitionDto::default()
+        };
+        let snapshot_command = |definitions: Vec<crate::core::model::SlotDefinitionDto>| {
+            WorkflowCommandDto::ReplaceSlotsSnapshot {
+                states: vec![state_a.clone(), state_b.clone()],
+                extra_slot_declarations: vec![],
+                slot_definitions: Some(definitions),
+            }
+        };
+
+        let first = store.apply(Some(1), snapshot_command(vec![definition.clone()])).unwrap();
+        assert_eq!(first.patch.states.iter().map(|state| state.id.as_str()).collect::<Vec<_>>(), vec!["a"]);
+        assert!(first.patch.slot_declarations.is_some());
+        assert!(first.patch.slot_definitions.is_some());
+
+        let repeated = store.apply(Some(2), snapshot_command(vec![definition.clone()])).unwrap();
+        assert_eq!(repeated.revision, 3);
+        assert!(repeated.patch.states.is_empty());
+        assert!(repeated.patch.slot_declarations.is_none());
+        assert!(repeated.patch.slot_definitions.is_none());
+
+        let mut moved_definition = definition.clone();
+        moved_definition.positions[0].x = 55.0;
+        let moved = store.apply(Some(3), snapshot_command(vec![moved_definition])).unwrap();
+        assert!(moved.patch.states.is_empty());
+        assert!(moved.patch.slot_declarations.is_none());
+        assert_eq!(moved.patch.slot_definitions.as_ref().map(Vec::len), Some(1));
+
+        let mut inherited_definition = definition;
+        inherited_definition.inherited = true;
+        let inherited = store.apply(Some(4), snapshot_command(vec![inherited_definition])).unwrap();
+        assert!(inherited.patch.states.is_empty());
+        assert!(inherited.patch.slot_declarations.as_ref().unwrap()[0].inherited);
+        assert!(inherited.patch.slot_definitions.as_ref().unwrap()[0].inherited);
+    }
+
+    #[test]
+    fn rejected_slot_snapshots_never_partially_modify_document() {
+        let store = WorkflowDocumentStore::default();
+        assert_eq!(store.replace(sample_workflow()).unwrap(), 1);
+        let changed_state = StateSlotsCommandDto {
+            state_id: "a".into(),
+            state_name: "A".into(),
+            input_slots: vec![EditorExportSlotDto {
+                key: "Read".into(),
+                path: "/target/example".into(),
+                ..EditorExportSlotDto::default()
+            }],
+            output_slots: vec![],
+        };
+
+        let invalid_state = store.apply(
+            Some(1),
+            WorkflowCommandDto::ReplaceSlotsSnapshot {
+                states: vec![
+                    changed_state.clone(),
+                    StateSlotsCommandDto {
+                        state_id: "missing".into(),
+                        state_name: "Missing".into(),
+                        input_slots: vec![],
+                        output_slots: vec![],
+                    },
+                ],
+                extra_slot_declarations: vec![],
+                slot_definitions: None,
+            },
+        );
+        assert!(invalid_state.unwrap_err().contains("Unknown state"));
+
+        let duplicate_definition = crate::core::model::SlotDefinitionDto {
+            xpath: "/target/example".into(),
+            ..crate::core::model::SlotDefinitionDto::default()
+        };
+        let invalid_definition = store.apply(
+            Some(1),
+            WorkflowCommandDto::ReplaceSlotsSnapshot {
+                states: vec![changed_state],
+                extra_slot_declarations: vec![],
+                slot_definitions: Some(vec![duplicate_definition.clone(), duplicate_definition]),
+            },
+        );
+        assert!(invalid_definition.unwrap_err().contains("duplicate slot XPath"));
+
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.revision, 1);
+        assert!(snapshot.workflow.states[0].input_slots.is_empty());
+        assert!(snapshot.workflow.slot_declarations.is_empty());
+        assert!(snapshot.workflow.slot_definitions.is_empty());
+    }
+
+    #[test]
     fn data_model_command_returns_concrete_patch_payload() {
         let store = WorkflowDocumentStore::default();
         assert_eq!(store.replace(sample_workflow()).unwrap(), 1);

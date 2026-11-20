@@ -72,7 +72,7 @@ pub(crate) struct ExitEvent {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub key: String,
     pub type_name: String,
@@ -81,7 +81,7 @@ pub(crate) struct Slot {
     pub inherited: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SlotDeclaration {
     pub key: String,
     pub state: String,
@@ -89,7 +89,7 @@ pub(crate) struct SlotDeclaration {
     pub inherited: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SlotDefinition {
     pub xpath: String,
     pub type_name: String,
@@ -133,7 +133,7 @@ pub(crate) struct EditorMetadata {
     pub reference_id: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct EditorPosition {
     pub x: f64,
     pub y: f64,

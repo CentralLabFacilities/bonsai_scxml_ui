@@ -235,10 +235,13 @@ fn replace_slots_snapshot(
     extra_slot_declarations: Vec<EditorExportSlotDeclarationDto>,
     slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
 ) -> Result<WorkflowCommandChanges, String> {
-    let mut changed_state_ids = Vec::new();
     let mut declarations = Vec::new();
     let mut seen_declarations = HashSet::new();
+    let mut next_state_slots = Vec::with_capacity(states.len());
 
+    // Build and validate the complete proposed snapshot before mutating Rust's
+    // authoritative workflow. An invalid state or duplicate definition must
+    // not leave previously visited skills partially updated.
     for state_slots in states {
         let state_id = StateId::from(state_slots.state_id);
         let position = index
@@ -250,18 +253,9 @@ fn replace_slots_snapshot(
         } else {
             workflow.states[position].scxml_id.clone()
         };
-
-        workflow.states[position].input_slots = state_slots
-            .input_slots
-            .iter()
-            .map(slot_from_editor)
-            .collect();
-        workflow.states[position].output_slots = state_slots
-            .output_slots
-            .iter()
-            .map(slot_from_editor)
-            .collect();
-        changed_state_ids.push(state_id.as_str().to_string());
+        let input_slots = state_slots.input_slots.iter().map(slot_from_editor).collect::<Vec<_>>();
+        let output_slots = state_slots.output_slots.iter().map(slot_from_editor).collect::<Vec<_>>();
+        next_state_slots.push((position, state_id, input_slots, output_slots));
 
         for slot in state_slots
             .input_slots
@@ -309,16 +303,15 @@ fn replace_slots_snapshot(
     }
     let mut canonical_seen = HashSet::new();
     declarations.retain(|slot| canonical_seen.insert((slot.key.clone(), slot.state.clone(), slot.xpath.clone())));
-    workflow.slot_declarations = declarations;
-    let mut slot_definitions_changed = false;
-    if let Some(definitions) = slot_definitions {
+
+    let next_definitions = if let Some(definitions) = slot_definitions {
         let mut seen = HashSet::new();
         for definition in &definitions {
             if definition.xpath.trim().is_empty() || !seen.insert(definition.xpath.as_str()) {
                 return Err(format!("Invalid or duplicate slot XPath '{}'", definition.xpath));
             }
         }
-        workflow.slot_definitions = definitions.into_iter()
+        Some(definitions.into_iter()
             .map(|definition| {
                 let inherited = definition.inherited || inherited_paths.contains(&definition.xpath);
                 crate::core::model::SlotDefinition {
@@ -328,15 +321,40 @@ fn replace_slots_snapshot(
                     positions: definition.positions.into_iter()
                         .map(EditorPosition::from_dto).collect(),
                 }
-            }).collect();
-        slot_definitions_changed = true;
+            }).collect::<Vec<_>>())
+    } else {
+        None
+    };
+
+    // A full snapshot is a convenient input format, not a reason to emit a
+    // full React Flow state patch. Only changed skills are projected back.
+    let mut changed_state_ids = Vec::new();
+    for (position, state_id, input_slots, output_slots) in next_state_slots {
+        let state = &mut workflow.states[position];
+        if state.input_slots != input_slots || state.output_slots != output_slots {
+            state.input_slots = input_slots;
+            state.output_slots = output_slots;
+            changed_state_ids.push(state_id.as_str().to_string());
+        }
+    }
+
+    let slot_declarations_changed = workflow.slot_declarations != declarations;
+    if slot_declarations_changed {
+        workflow.slot_declarations = declarations;
+    }
+    let mut slot_definitions_changed = false;
+    if let Some(definitions) = next_definitions {
+        slot_definitions_changed = workflow.slot_definitions != definitions;
+        if slot_definitions_changed {
+            workflow.slot_definitions = definitions;
+        }
     }
     changed_state_ids.sort();
     changed_state_ids.dedup();
 
     Ok(WorkflowCommandChanges {
         changed_state_ids,
-        slot_declarations_changed: true,
+        slot_declarations_changed,
         slot_definitions_changed,
         ..WorkflowCommandChanges::default()
     })
