@@ -742,6 +742,20 @@ export function useRustWorkflowDocument({
   // must rebuild every declaration consistently (including inheritSlot).
   // Pure layout updates need only editor slot definitions, not every skill.
   const commitSlotSnapshot = useCallback(async (snapshot, debugContext = null) => {
+    // Compare the normalized slot metadata directly. Serializing two complete
+    // definition arrays per small edit was an avoidable allocation and traversal.
+    const sameDefinitionMetadata = (left, right) =>
+      left.length === right.length && left.every((definition, index) => {
+        const next = right[index];
+        return definition.xpath === next.xpath && definition.typeName === next.typeName &&
+          definition.inherited === next.inherited &&
+          definition.positions.length === next.positions.length &&
+          definition.positions.every((position, positionIndex) => {
+            const target = next.positions[positionIndex];
+            return Object.is(position.x, target.x) && Object.is(position.y, target.y) &&
+              position.instanceId === target.instanceId && position.cloneType === target.cloneType;
+          });
+      });
     const previous = lastCommittedSlotSnapshotRef.current;
     // The slot projector keeps each unchanged state's normalized binding
     // object. Compare those by identity instead of serializing every skill on
@@ -757,7 +771,7 @@ export function useRustWorkflowDocument({
     const sameBindings = sameStates &&
       JSON.stringify(previous.extraSlotDeclarations) === JSON.stringify(snapshot.extraSlotDeclarations);
     const sameDefinitions = previous &&
-      JSON.stringify(previous.slotDefinitions) === JSON.stringify(snapshot.slotDefinitions);
+      sameDefinitionMetadata(previous.slotDefinitions, snapshot.slotDefinitions);
 
     if (sameBindings && sameDefinitions) {
       slotDebug("slot-sync: unchanged, skipping IPC", { debugContext });

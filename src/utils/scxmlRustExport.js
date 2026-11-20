@@ -224,7 +224,7 @@ const buildManualSlotDeclarations = (manualSlots = []) =>
 
 // XPath is unique within each source SCXML. Bindings are separate; empty
 // definitions and their visual clones are saved only in editor metadata.
-export const buildRustSlotDefinitions = ({ nodes = [], manualSlots = [], slotNodes = [] } = {}) => {
+export const buildRustSlotDefinitions = ({ nodes = [], manualSlots = [], slotNodes = [] } = {}, slotStateCache = null) => {
   const byPath = new Map();
   const add = (path, properties = {}) => {
     const normalized = String(path || "").trim();
@@ -246,8 +246,23 @@ export const buildRustSlotDefinitions = ({ nodes = [], manualSlots = [], slotNod
   }
   for (const node of nodes || []) {
     if (node?.data?.isSkillClone || node?.data?.isStateClone) continue;
-    for (const slot of [...(node?.data?.inSlots || []), ...(node?.data?.outSlots || [])]) {
-      add(slot?.inherited?.xpath || slot?.path, { inherited: Boolean(slot?.inherited), type: slot?.type });
+    // The state projector has already identified unchanged React Flow node data.
+    // Reuse its per-node slot contributions, but still merge every contribution
+    // in document order: XPath inheritance/type priority must remain unchanged.
+    const record = slotStateCache?.entries?.get(node.id);
+    const matches = record && record.data === node.data && record.type === node.type &&
+      record.parentId === node.parentId;
+    let definitions = matches ? record.definitionSlots : null;
+    if (!definitions) {
+      definitions = [...(node?.data?.inSlots || []), ...(node?.data?.outSlots || [])].map((slot) => ({
+        path: slot?.inherited?.xpath || slot?.path,
+        inherited: Boolean(slot?.inherited),
+        type: slot?.type,
+      }));
+      if (matches) record.definitionSlots = definitions;
+    }
+    for (const definition of definitions) {
+      add(definition.path, definition);
     }
   }
   for (const visual of slotNodes || []) {
@@ -294,6 +309,7 @@ export const buildRustSlotStateSnapshots = (nodes = [], cache = null) => {
       parentId: source.parentId,
       // Slot arrays are normalized only when this semantic state changes.
       snapshot: unchanged ? old.snapshot : null,
+      definitionSlots: unchanged ? old.definitionSlots : null,
     };
     next?.set(source.id, record);
     return record;
@@ -354,7 +370,7 @@ export const buildRustSlotsSnapshot = (
   return {
     states,
     extraSlotDeclarations: buildManualSlotDeclarations(manualSlots),
-    slotDefinitions: buildRustSlotDefinitions({ nodes, manualSlots, slotNodes }),
+    slotDefinitions: buildRustSlotDefinitions({ nodes, manualSlots, slotNodes }, preparedGraph ? null : slotStateCache),
   };
 };
 
