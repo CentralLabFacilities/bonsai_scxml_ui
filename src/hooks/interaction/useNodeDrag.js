@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { resolveCollisionScope } from "../../utils/nodeCollisions";
-import { cleanEventsForDeletedStates } from "../../utils/transitionDeletion";
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
-import { createEditorNodeIndex, preserveSlotsAfterSkillDeletion } from "../../utils/editorGraph";
+import { createEditorNodeIndex } from "../../utils/editorGraph";
 import {
   findParallelLaneSkillConflicts,
   describeParallelLaneSkillConflict,
@@ -79,12 +78,10 @@ export function useNodeDrag({
   setHoveredEditorEdgeId,
   screenToFlowPosition,
   getNodes,
-  getDocumentSnapshot,
-  checkSlotConnection,
   flushPendingNodeChanges,
   syncStatePosition,
   syncStateEditorPositions,
-  syncRemovedStates,
+  requestDeleteNodes,
   onParallelSkillConflict,
 }) {
   const [parallelDropTargetId, setParallelDropTargetId] = useState(null);
@@ -333,114 +330,12 @@ export function useNodeDrag({
       const element = document.elementFromPoint(event.clientX, event.clientY);
 
       if (element?.closest(".trash-bin-dropzone")) {
-        const currentNodes = getNodes();
-        const graphIndex = createEditorNodeIndex(currentNodes);
-        const clonesBySource = new Map();
-        currentNodes.forEach((candidate) => {
-          if (!(candidate.data?.isSkillClone || candidate.data?.isStateClone) || !candidate.data?.cloneOfNodeId) {
-            return;
-          }
-
-          const sourceId = candidate.data.cloneOfNodeId;
-          if (!clonesBySource.has(sourceId)) {
-            clonesBySource.set(sourceId, []);
-          }
-          clonesBySource.get(sourceId).push(candidate);
-        });
-
-        const idsToDelete = new Set();
-        const pendingIds = [node.id];
-        for (let index = 0; index < pendingIds.length; index += 1) {
-          const currentId = pendingIds[index];
-          if (!currentId || idsToDelete.has(currentId)) continue;
-
-          idsToDelete.add(currentId);
-          graphIndex.getChildren(currentId).forEach((child) => {
-            if (!idsToDelete.has(child.id)) pendingIds.push(child.id);
-          });
-          (clonesBySource.get(currentId) || []).forEach((clone) => {
-            if (!idsToDelete.has(clone.id)) pendingIds.push(clone.id);
-          });
-        }
-
-        const removedReferenceNodes = currentNodes.filter(
-          (candidate) =>
-            idsToDelete.has(candidate.id) && (candidate.data?.isSkillClone || candidate.data?.isStateClone),
-        );
-        const referenceStateIds = removedReferenceNodes.map((candidate) => candidate.id);
-        const referenceSourceIds = Array.from(
-          new Set(
-            removedReferenceNodes
-              .map((candidate) => candidate.data?.cloneOfNodeId)
-              .filter((sourceId) => sourceId && !idsToDelete.has(sourceId)),
-          ),
-        );
-        const removedSemanticNodes = currentNodes.filter(
-          (candidate) =>
-            idsToDelete.has(candidate.id) && !candidate.data?.isSkillClone && !candidate.data?.isStateClone,
-        );
-        const currentManualSlots = getDocumentSnapshot?.()?.manualSlots || [];
-        const retainedSlots = preserveSlotsAfterSkillDeletion(currentManualSlots, currentNodes, idsToDelete);
-        const refreshSlots = retainedSlots !== currentManualSlots || removedSemanticNodes.some(
-          (candidate) =>
-            (candidate.data?.inSlots || []).some((slot) => slot?.path) ||
-            (candidate.data?.outSlots || []).some((slot) => slot?.path) ||
-            (candidate.data?.inheritedSlots || []).some((slot) => slot?.path),
-        );
-        // Delete state nodes, their semantic transitions and orphaned slot
-        // references in one transaction. No nested React state updater.
-        updateGraph(
-          ({ nodes: allNodes, edges: currentEdges, slotEdges: currentSlotEdges, slotNodes: currentSlotNodes }) => {
-            const nextNodes = allNodes
-              .filter((candidate) => !idsToDelete.has(candidate.id))
-              .map((candidate) => {
-                const currentEvents = candidate.data?.events || [];
-                const nextEvents = cleanEventsForDeletedStates(currentEvents, idsToDelete);
-                return nextEvents.length === currentEvents.length &&
-                  nextEvents.every((event, index) => event === currentEvents[index])
-                  ? candidate
-                  : { ...candidate, data: { ...candidate.data, events: nextEvents } };
-              });
-            const edgeReferencesDeletedState = (edge) =>
-              [
-                edge.source,
-                edge.target,
-                edge.data?.boundaryOriginalSource,
-                edge.data?.boundaryOriginalTarget,
-                edge.data?.compoundOriginalSource,
-                edge.data?.compoundOriginalTarget,
-                edge.data?.parallelOriginalSource,
-                edge.data?.parallelOriginalTarget,
-                ...(edge.data?.boundaryOriginalSources || []).map(
-                  (source) => source?.sourceId || source?.nodeId || source?.id,
-                ),
-              ].some((id) => idsToDelete.has(id));
-            const nextEdges = currentEdges.filter((edge) => !edgeReferencesDeletedState(edge));
-            const nextSlotEdges = currentSlotEdges.filter(
-              (edge) => !idsToDelete.has(edge.source) && !idsToDelete.has(edge.target),
-            );
-            const connectedNodeIds = new Set(
-              nextSlotEdges.flatMap((edge) => [edge.source, edge.target].filter(Boolean)),
-            );
-            return {
-              nodes: nextNodes,
-              edges: nextEdges,
-              slotEdges: nextSlotEdges,
-              slotNodes: currentSlotNodes,
-              manualSlots: retainedSlots,
-            };
-          },
-        );
-
-        if (refreshSlots) checkSlotConnection?.();
-        setSelectedNodeId((id) => (idsToDelete.has(id) ? null : id));
-
-        void syncRemovedStates?.([...idsToDelete], {
-          refreshSlots,
-          referenceStateIds,
-          referenceSourceIds,
-        });
-
+        // Trash is only another deletion gesture. The shared React Flow
+        // deletion pipeline handles descendants, visual references, event
+        // cleanup, slot bindings, parallel lanes, and Rust synchronization.
+        // Keeping this path here caused divergent cleanup and stale SCXML.
+        requestDeleteNodes?.([node.id]);
+        setSelectedNodeId(null);
         setDraggingNodeId(null);
         setIsDraggingNode(false);
         setIsOverTrash(false);
@@ -893,15 +788,13 @@ export function useNodeDrag({
     [
       activeMode,
       getNodes,
-      getDocumentSnapshot,
-      checkSlotConnection,
       flushPendingNodeChanges,
       screenToFlowPosition,
       setNodes,
       updateGraph,
       syncStatePosition,
       syncStateEditorPositions,
-      syncRemovedStates,
+      requestDeleteNodes,
       onParallelSkillConflict,
       setSelectedNodeId,
     ],

@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { MarkerType } from "@xyflow/react";
 import {
   SLOT_CONNECTION_COLORS,
+  createEditorNodeIndex,
   getSlotEdgeEndpoints,
   isKnownSlotType,
   isSlotDeletionProtected,
@@ -210,7 +211,11 @@ export function useSlotGraph({
         );
       });
 
-      const targetNodeById = new Map(targetNodes.map((node) => [node.id, node]));
+      // Reuse one hierarchy index across all slot placement calculations.
+      // Nested graphs previously searched the entire node array once for
+      // every ancestor of every slot accessor and every layout node.
+      const graphIndex = createEditorNodeIndex(targetNodes);
+      const targetNodeById = graphIndex.byId;
       const slotSpawnCountByAnchor = new Map();
       const getAccessAnchoredSlotPosition = (accessNodeIds = []) => {
         const accessors = accessNodeIds.map((nodeId) => targetNodeById.get(nodeId)).filter(Boolean);
@@ -220,7 +225,7 @@ export function useSlotGraph({
         let maxRight = -Infinity;
         let maxBottom = -Infinity;
         accessors.forEach((node) => {
-          const absolute = getAbsoluteNodePosition(node, targetNodes);
+          const absolute = getAbsoluteNodePosition(node, targetNodes, graphIndex);
           const size = getNodeSize(node);
           minLeft = Math.min(minLeft, absolute.x);
           maxRight = Math.max(maxRight, absolute.x + size.width);
@@ -252,7 +257,7 @@ export function useSlotGraph({
       const slotLayoutNodes = targetNodes.filter((node) => node.type !== "parallelLane");
       const slotLayoutBounds = slotLayoutNodes.reduce(
         (bounds, node) => {
-          const absolutePosition = getAbsoluteNodePosition(node, targetNodes);
+          const absolutePosition = getAbsoluteNodePosition(node, targetNodes, graphIndex);
           const size = getNodeSize(node);
 
           return {

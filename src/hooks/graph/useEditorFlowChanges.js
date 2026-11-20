@@ -11,7 +11,7 @@ import { canonicalizeVisibleEdgeChanges } from "../../utils/transitionVisualOwne
 import { isWildcardTransitionEvent } from "../../utils/transitionEvents";
 import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions } from "../../utils/transitionDeletion";
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
-import { getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath, preserveSlotsAfterSkillDeletion, preserveSlotsAfterBindingRemoval } from "../../utils/editorGraph";
+import { createEditorNodeIndex, getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath, preserveSlotsAfterSkillDeletion, preserveSlotsAfterBindingRemoval } from "../../utils/editorGraph";
 import { PARALLEL_BOTTOM_PADDING, PARALLEL_HEADER_HEIGHT } from "../../utils/editorGeometry";
 
 /**
@@ -134,19 +134,32 @@ export function useEditorFlowChanges({
             }
           });
 
-          // React Flow can emit only the removed parent for structural
-          // helpers. Expand the local removal too, not only the Rust
-          // command, so deleting a Parallel lane cannot leave invisible
-          // orphan children behind.
-          let expandedLocalRemoval = true;
-          while (expandedLocalRemoval) {
-            expandedLocalRemoval = false;
-            currentNodes.forEach((node) => {
-              if (removedNodeIds.has(node.id)) return;
-              if (node.parentId && removedNodeIds.has(node.parentId)) {
-                removedNodeIds.add(node.id);
-                expandedLocalRemoval = true;
-              }
+          // Expand the same deletion set for every gesture (keyboard,
+          // context menu, or trash). Removing a semantic state also removes
+          // all of its descendants and its visual references. Removing only
+          // a reference never deletes its semantic source.
+          const graphIndex = createEditorNodeIndex(currentNodes);
+          const referencesBySource = new Map();
+          currentNodes.forEach((candidate) => {
+            if (!(candidate.data?.isSkillClone || candidate.data?.isStateClone)) return;
+            const sourceId = candidate.data?.cloneOfNodeId;
+            if (!sourceId) return;
+            if (!referencesBySource.has(sourceId)) referencesBySource.set(sourceId, []);
+            referencesBySource.get(sourceId).push(candidate.id);
+          });
+
+          const pendingRemovalIds = [...removedNodeIds];
+          for (let index = 0; index < pendingRemovalIds.length; index += 1) {
+            const removedId = pendingRemovalIds[index];
+            graphIndex.getChildren(removedId).forEach((child) => {
+              if (removedNodeIds.has(child.id)) return;
+              removedNodeIds.add(child.id);
+              pendingRemovalIds.push(child.id);
+            });
+            (referencesBySource.get(removedId) || []).forEach((referenceId) => {
+              if (removedNodeIds.has(referenceId)) return;
+              removedNodeIds.add(referenceId);
+              pendingRemovalIds.push(referenceId);
             });
           }
 

@@ -632,12 +632,13 @@ function AppContent() {
     setHoveredEditorEdgeId,
     screenToFlowPosition,
     getNodes,
-    getDocumentSnapshot,
-    checkSlotConnection,
     flushPendingNodeChanges,
     syncStatePosition: rustWorkflowDocument.syncStatePosition,
     syncStateEditorPositions: rustWorkflowDocument.syncStateEditorPositions,
-    syncRemovedStates: rustWorkflowDocument.syncRemovedStates,
+    // The handler is declared below because the visible graph projection
+    // depends on the drag hook. It is only invoked after initialization,
+    // when a user drops a node onto the trash.
+    requestDeleteNodes: (ids) => handleNodesChange(ids.map((id) => ({ id, type: "remove" }))),
     onParallelSkillConflict: (message) =>
       notify({ tone: "danger", message, id: "parallel-lane-duplicate", duration: 2300 }),
   });
