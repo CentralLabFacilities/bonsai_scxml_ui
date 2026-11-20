@@ -25,6 +25,9 @@ pub(crate) struct WorkflowDto {
     pub data_model: Vec<DataModelEntryDto>,
     #[serde(default)]
     pub slot_declarations: Vec<SlotDeclarationDto>,
+    /// Editor-owned slot definitions, including unbound paths and visual instances.
+    #[serde(default)]
+    pub slot_definitions: Vec<SlotDefinitionDto>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -155,6 +158,19 @@ pub(crate) struct SlotDeclarationDto {
     pub xpath: String,
     #[serde(default)]
     pub inherited: bool,
+}
+
+/// Editor-only metadata. Runtime <slot> declarations remain binding-specific.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SlotDefinitionDto {
+    pub xpath: String,
+    #[serde(default)]
+    pub type_name: String,
+    #[serde(default)]
+    pub inherited: bool,
+    #[serde(default)]
+    pub positions: Vec<EditorPositionDto>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

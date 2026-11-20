@@ -107,6 +107,7 @@ export function useRustWorkflowDocument({
   edges,
   globalDataModel,
   manualSlots,
+  slotNodes,
   updateGraph,
   setGlobalDataModel,
 }) {
@@ -123,8 +124,8 @@ export function useRustWorkflowDocument({
   const editorStateRef = useRef(null);
 
   useLayoutEffect(() => {
-    editorStateRef.current = { nodes, edges, globalDataModel, manualSlots };
-  }, [nodes, edges, globalDataModel, manualSlots]);
+    editorStateRef.current = { nodes, edges, globalDataModel, manualSlots, slotNodes };
+  }, [nodes, edges, globalDataModel, manualSlots, slotNodes]);
 
   const enqueue = useCallback((operation, generation = documentGenerationRef.current) => {
     const enqueuedAt = editorPerfNow();

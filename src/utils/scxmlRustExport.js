@@ -215,7 +215,51 @@ const buildManualSlotDeclarations = (manualSlots = []) =>
     }))
     .filter((slot) => slot.key && slot.state);
 
-export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], preparedGraph = null } = {}) => {
+// XPath is unique within each source SCXML. Bindings are separate; empty
+// definitions and their visual clones are saved only in editor metadata.
+export const buildRustSlotDefinitions = ({ nodes = [], manualSlots = [], slotNodes = [] } = {}) => {
+  const byPath = new Map();
+  const add = (path, properties = {}) => {
+    const normalized = String(path || "").trim();
+    if (!normalized) return;
+    const xpath = normalized.startsWith("/") ? normalized : `/${normalized}`;
+    const existing = byPath.get(xpath) || { xpath, typeName: "", inherited: false, positions: [] };
+    existing.inherited ||= Boolean(properties.inherited);
+    if (!existing.typeName || existing.typeName === "Unknown") {
+      existing.typeName = String(properties.type || existing.typeName || "");
+    }
+    byPath.set(xpath, existing);
+    return existing;
+  };
+  for (const declaration of manualSlots || []) {
+    add(declaration?.inherited?.xpath || declaration?.path, {
+      inherited: declaration?.slotKind === "inheritSlot" || Boolean(declaration?.inherited),
+      type: declaration?.type,
+    });
+  }
+  for (const node of nodes || []) {
+    if (node?.data?.isSkillClone || node?.data?.isStateClone) continue;
+    for (const slot of [...(node?.data?.inSlots || []), ...(node?.data?.outSlots || [])]) {
+      add(slot?.inherited?.xpath || slot?.path, { inherited: Boolean(slot?.inherited), type: slot?.type });
+    }
+  }
+  for (const visual of slotNodes || []) {
+    if (visual?.type !== "slot") continue;
+    const definition = add(visual?.data?.path, {
+      inherited: Boolean(visual?.data?.currentMachineInherited),
+      type: visual?.data?.slotType,
+    });
+    if (!definition) continue;
+    definition.positions.push({
+      x: Number(visual?.position?.x || 0), y: Number(visual?.position?.y || 0),
+      instanceId: visual?.data?.isSlotClone ? String(visual.id) : null,
+      cloneType: visual?.data?.isSlotClone ? "slot" : null,
+    });
+  }
+  return [...byPath.values()];
+};
+
+export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], slotNodes = [], preparedGraph = null } = {}) => {
   const exportNodes = preparedGraph?.nodes || prepareNodesForScxml(nodes || []);
   const states = exportNodes.map((node) => {
     const stateId = String(node?.id || "");
@@ -232,6 +276,7 @@ export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], preparedG
   return {
     states,
     extraSlotDeclarations: buildManualSlotDeclarations(manualSlots),
+    slotDefinitions: buildRustSlotDefinitions({ nodes, manualSlots, slotNodes }),
   };
 };
 
@@ -292,13 +337,14 @@ export const buildRustEditorStructureSnapshot = ({ nodes = [], edges = [], prepa
   };
 };
 
-export const buildRustEditorExportRequest = ({ nodes, edges, globalDataModel, manualSlots }) => {
+export const buildRustEditorExportRequest = ({ nodes, edges, globalDataModel, manualSlots, slotNodes }) => {
   const structure = buildRustEditorStructureSnapshot({ nodes, edges });
 
   return {
     ...structure,
     dataModel: buildRustDataModelEntries(globalDataModel),
     extraSlotDeclarations: buildManualSlotDeclarations(manualSlots),
+    slotDefinitions: buildRustSlotDefinitions({ nodes, manualSlots, slotNodes }),
   };
 };
 
@@ -309,8 +355,9 @@ export const getWorkflowDocumentFingerprint = ({
   edges = [],
   globalDataModel = [],
   manualSlots = [],
+  slotNodes = [],
 } = {}) => {
-  const request = buildRustEditorExportRequest({ nodes, edges, globalDataModel, manualSlots });
+  const request = buildRustEditorExportRequest({ nodes, edges, globalDataModel, manualSlots, slotNodes });
   const normalizeBindings = (slots) =>
     slots.map(({ key, state, xpath, inherited }) => {
       const path = xpath.trim();

@@ -11,9 +11,8 @@ import { canonicalizeVisibleEdgeChanges } from "../../utils/transitionVisualOwne
 import { isWildcardTransitionEvent } from "../../utils/transitionEvents";
 import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions } from "../../utils/transitionDeletion";
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
-import { getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath } from "../../utils/editorGraph";
+import { getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath, preserveSlotsAfterSkillDeletion, preserveSlotsAfterBindingRemoval } from "../../utils/editorGraph";
 import { PARALLEL_BOTTOM_PADDING, PARALLEL_HEADER_HEIGHT } from "../../utils/editorGeometry";
-import { withoutDeletedSkillDeclarations } from "../../utils/slotDeletion.js";
 
 /**
  * Owns the React Flow change pipeline that bridges visual graph changes back
@@ -151,11 +150,7 @@ export function useEditorFlowChanges({
             });
           }
 
-          const cleanedManualSlots = withoutDeletedSkillDeclarations(
-            live.manualSlots || [],
-            currentNodes,
-            removedNodeIds,
-          );
+          const retainedSlots = preserveSlotsAfterSkillDeletion(live.manualSlots || [], currentNodes, removedNodeIds);
           const nonRemovalChanges = graphChanges.filter((change) => change.type !== "remove");
           const effectiveGraphChanges = [
             ...nonRemovalChanges,
@@ -259,7 +254,7 @@ export function useEditorFlowChanges({
               ];
               return !sources.some((id) => removedNodeIds.has(id));
             });
-            return { nodes: nextNodes, edges: nextEdges, manualSlots: cleanedManualSlots };
+            return { nodes: nextNodes, edges: nextEdges, manualSlots: retainedSlots };
           });
 
           if (removedNodeIds.size > 0) {
@@ -284,7 +279,7 @@ export function useEditorFlowChanges({
             const removedSemanticNodes = removedNodes.filter(
               (node) => !node.data?.isSkillClone && !node.data?.isStateClone,
             );
-            const refreshSlots = cleanedManualSlots !== live.manualSlots || removedSemanticNodes.some(
+            const refreshSlots = retainedSlots !== live.manualSlots || removedSemanticNodes.some(
               (node) =>
                 (node.data?.inSlots || []).some((slot) => slot?.path) ||
                 (node.data?.outSlots || []).some((slot) => slot?.path) ||
@@ -610,8 +605,8 @@ export function useEditorFlowChanges({
         // Keep both directional bindings and both visible edges in
         // the same document transaction. React Flow must never see
         // only half of a shared binding removed.
-        updateGraph((graph) => ({
-          nodes: graph.nodes.map((node) => {
+        updateGraph((graph) => {
+          const nextNodes = graph.nodes.map((node) => {
             let nextNode = node;
             removedEdges.forEach((edge) => {
               if (edge.data?.subMachineInherited) return;
@@ -642,9 +637,13 @@ export function useEditorFlowChanges({
               nextNode = { ...nextNode, data };
             });
             return nextNode;
-          }),
-          slotEdges: applyEdgeChanges(slotChanges, graph.slotEdges),
-        }));
+          });
+          return {
+            nodes: nextNodes,
+            manualSlots: preserveSlotsAfterBindingRemoval(graph.manualSlots, graph.nodes, nextNodes, removedEdges),
+            slotEdges: applyEdgeChanges(slotChanges, graph.slotEdges),
+          };
+        });
       } else {
         onSlotEdgesChange(slotChanges);
       }

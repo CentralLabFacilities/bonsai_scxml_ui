@@ -58,6 +58,8 @@ pub(crate) struct WorkflowPatchDto {
     pub data_model: Option<Vec<DataModelEntryDto>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_declarations: Option<Vec<SlotDeclarationDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
     #[serde(default)]
     pub parallel_lane_updates: Vec<ParallelLaneEditorPatchDto>,
 }
@@ -253,6 +255,8 @@ pub(crate) enum WorkflowCommandDto {
         #[serde(default)]
         #[serde(rename = "extraSlotDeclarations")]
         extra_slot_declarations: Vec<EditorExportSlotDeclarationDto>,
+        #[serde(default, rename = "slotDefinitions")]
+        slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
     },
     ReplaceTargetedTransitions {
         #[serde(rename = "sourceStateId")]

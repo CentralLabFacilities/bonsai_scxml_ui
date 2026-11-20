@@ -9,6 +9,8 @@ pub(crate) struct EditorExportRequestDto {
     pub data_model: Vec<EditorExportDataModelEntryDto>,
     #[serde(default)]
     pub extra_slot_declarations: Vec<EditorExportSlotDeclarationDto>,
+    #[serde(default)]
+    pub slot_definitions: Vec<crate::core::model::SlotDefinitionDto>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

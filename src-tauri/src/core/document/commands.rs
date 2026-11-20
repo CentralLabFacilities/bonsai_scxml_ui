@@ -28,6 +28,7 @@ pub(crate) struct WorkflowCommandChanges {
     pub changed_transition_ids: Vec<String>,
     pub data_model_changed: bool,
     pub slot_declarations_changed: bool,
+    pub slot_definitions_changed: bool,
     pub index_changed: bool,
     /// The frontend already applied this state-only mutation optimistically.
     /// Keep the changed ids for backend bookkeeping, but do not serialize the
@@ -110,7 +111,8 @@ pub(crate) fn apply_command(
         WorkflowCommandDto::ReplaceSlotsSnapshot {
             states,
             extra_slot_declarations,
-        } => replace_slots_snapshot(workflow, index, states, extra_slot_declarations),
+            slot_definitions,
+        } => replace_slots_snapshot(workflow, index, states, extra_slot_declarations, slot_definitions),
         WorkflowCommandDto::ReplaceTargetedTransitions {
             source_state_id,
             transitions,
@@ -141,6 +143,7 @@ fn replace_editor_transitions(
         edges,
         data_model: Vec::new(),
         extra_slot_declarations: Vec::new(),
+        slot_definitions: Vec::new(),
     })?;
 
     let mut next_edge_targets = rebuilt
@@ -230,6 +233,7 @@ fn replace_slots_snapshot(
     index: &WorkflowIndex,
     states: Vec<StateSlotsCommandDto>,
     extra_slot_declarations: Vec<EditorExportSlotDeclarationDto>,
+    slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
 ) -> Result<WorkflowCommandChanges, String> {
     let mut changed_state_ids = Vec::new();
     let mut declarations = Vec::new();
@@ -279,7 +283,7 @@ fn replace_slots_snapshot(
         let state = declaration.state.trim().to_string();
         let xpath = normalize_xpath(&declaration.xpath);
         // Normal resources need only a path; key/state describe optional bindings.
-        if xpath.is_empty() || (declaration.inherited && (key.is_empty() || state.is_empty())) {
+        if xpath.is_empty() || key.is_empty() || state.is_empty() {
             continue;
         }
         push_unique_slot_declaration(
@@ -294,13 +298,46 @@ fn replace_slots_snapshot(
         );
     }
 
+    // Normalize legacy mixed <slot>/<inheritSlot> records by XPath.
+    let mut inherited_paths = declarations.iter().filter(|slot| slot.inherited)
+        .map(|slot| slot.xpath.clone()).collect::<HashSet<_>>();
+    if let Some(definitions) = slot_definitions.as_ref() {
+        inherited_paths.extend(definitions.iter().filter(|slot| slot.inherited).map(|slot| slot.xpath.clone()));
+    }
+    for declaration in &mut declarations {
+        declaration.inherited |= inherited_paths.contains(&declaration.xpath);
+    }
+    let mut canonical_seen = HashSet::new();
+    declarations.retain(|slot| canonical_seen.insert((slot.key.clone(), slot.state.clone(), slot.xpath.clone())));
     workflow.slot_declarations = declarations;
+    let mut slot_definitions_changed = false;
+    if let Some(definitions) = slot_definitions {
+        let mut seen = HashSet::new();
+        for definition in &definitions {
+            if definition.xpath.trim().is_empty() || !seen.insert(definition.xpath.as_str()) {
+                return Err(format!("Invalid or duplicate slot XPath '{}'", definition.xpath));
+            }
+        }
+        workflow.slot_definitions = definitions.into_iter()
+            .map(|definition| {
+                let inherited = definition.inherited || inherited_paths.contains(&definition.xpath);
+                crate::core::model::SlotDefinition {
+                    xpath: definition.xpath,
+                    inherited,
+                    type_name: definition.type_name,
+                    positions: definition.positions.into_iter()
+                        .map(EditorPosition::from_dto).collect(),
+                }
+            }).collect();
+        slot_definitions_changed = true;
+    }
     changed_state_ids.sort();
     changed_state_ids.dedup();
 
     Ok(WorkflowCommandChanges {
         changed_state_ids,
         slot_declarations_changed: true,
+        slot_definitions_changed,
         ..WorkflowCommandChanges::default()
     })
 }
@@ -635,6 +672,7 @@ fn merge_command_changes(target: &mut WorkflowCommandChanges, source: WorkflowCo
         .extend(source.changed_transition_ids);
     target.data_model_changed |= source.data_model_changed;
     target.slot_declarations_changed |= source.slot_declarations_changed;
+    target.slot_definitions_changed |= source.slot_definitions_changed;
     target.index_changed |= source.index_changed;
 }
 

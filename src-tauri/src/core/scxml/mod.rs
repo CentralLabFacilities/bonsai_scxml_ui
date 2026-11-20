@@ -185,4 +185,43 @@ needs the corresponding spirit in /Spirit
         assert!(serialized.contains("<send event=\"behavior.success\"/>"));
         assert!(!serialized.contains("target=\"\""));
     }
+    #[test]
+    fn editor_only_unused_slots_survive_without_invalid_runtime_bindings() {
+        let xml = r#"<scxml xmlns="http://www.w3.org/2005/07/scxml"
+            xmlns:editor="http://bonsai.cit-ec.uni-bielefeld.de/editor">
+            <editor:metadata><editor:slots>
+              <editor:slot xpath="/unused" inherited="true" type="String">
+                <editor:position x="120.5" y="-42"/>
+                <editor:position x="320" y="60" instance="clone-a" clone="slot"/>
+              </editor:slot>
+            </editor:slots></editor:metadata>
+        </scxml>"#;
+        let workflow = parse_scxml(xml).unwrap();
+        assert!(workflow.slot_declarations.is_empty());
+        assert_eq!(workflow.slot_definitions.len(), 1);
+        assert!(workflow.slot_definitions[0].inherited);
+        assert_eq!(workflow.slot_definitions[0].positions.len(), 2);
+        let saved = serialize_scxml(&workflow).unwrap();
+        assert!(saved.contains("<editor:slot xpath=\"/unused\""));
+        assert!(!saved.contains("<data id=\"#_SLOTS\">"));
+        let reopened = parse_scxml(&saved).unwrap();
+        assert_eq!(reopened.slot_definitions[0].xpath, "/unused");
+        assert_eq!(reopened.slot_definitions[0].positions[1].instance_id.as_deref(), Some("clone-a"));
+    }
+
+    #[test]
+    fn inherit_is_uniform_per_xpath_in_one_source_file() {
+        let xml = r##"<scxml><datamodel><data id="#_SLOTS"><slots>
+          <slot key="Read" state="SkillA" xpath="/target/example"/>
+          <inheritSlot key="Write" state="SkillB" xpath="/target/example"/>
+        </slots></data></datamodel><state id="SkillA"/><state id="SkillB"/></scxml>"##;
+        let workflow = parse_scxml(xml).unwrap();
+        assert_eq!(workflow.slot_declarations.len(), 2);
+        assert!(workflow.slot_declarations.iter().all(|slot| slot.inherited));
+        assert_eq!(workflow.slot_definitions.len(), 1);
+        let saved = serialize_scxml(&workflow).unwrap();
+        assert_eq!(saved.matches("<inheritSlot ").count(), 2);
+        assert_eq!(saved.matches("<slot ").count(), 0);
+    }
+
 }

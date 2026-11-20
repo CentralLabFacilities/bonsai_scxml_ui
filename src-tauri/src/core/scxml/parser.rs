@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::core::model::{
     AssignmentDto, DataModelEntryDto, EditorEdgeTargetDto, EditorMetadataDto, EditorPositionDto,
-    ExitEventDto, ParameterDto, SlotDeclarationDto, StateDto, StateKindDto, TransitionDto,
+    ExitEventDto, ParameterDto, SlotDeclarationDto, SlotDefinitionDto, StateDto, StateKindDto, TransitionDto,
     Workflow, WorkflowDto,
 };
 
@@ -50,7 +50,29 @@ fn parse_scxml_dto(xml: &str) -> Result<WorkflowDto, String> {
 
     let initial_scxml_state_id = non_empty(root.attr("initial"));
     let name = non_empty(root.attr("name")).or_else(|| non_empty(root.attr("id")));
-    let (data_model, slot_declarations) = parse_root_datamodel(&root);
+    let (data_model, mut slot_declarations) = parse_root_datamodel(&root);
+    let mut slot_definitions = parse_root_slot_definitions(&root);
+    // Inheritance belongs to the XPath in this source file, not to a
+    // particular skill binding. Mixed legacy declarations are normalized.
+    let mut inherited = slot_declarations.iter().filter(|s| s.inherited)
+        .map(|s| s.xpath.clone()).collect::<std::collections::HashSet<_>>();
+    inherited.extend(slot_definitions.iter().filter(|s| s.inherited).map(|s| s.xpath.clone()));
+    for slot in &mut slot_declarations {
+        slot.inherited |= inherited.contains(&slot.xpath);
+    }
+    for definition in &mut slot_definitions {
+        definition.inherited |= inherited.contains(&definition.xpath);
+    }
+    // Old files have declarations but no independent slot metadata.
+    for declaration in &slot_declarations {
+        if !slot_definitions.iter().any(|item| item.xpath == declaration.xpath) {
+            slot_definitions.push(SlotDefinitionDto {
+                xpath: declaration.xpath.clone(),
+                inherited: declaration.inherited,
+                ..SlotDefinitionDto::default()
+            });
+        }
+    }
     let mut context = ParseContext::new();
 
     for child in &root.children {
@@ -84,6 +106,7 @@ fn parse_scxml_dto(xml: &str) -> Result<WorkflowDto, String> {
         transitions: context.transitions,
         data_model,
         slot_declarations,
+        slot_definitions,
     })
 }
 
@@ -229,6 +252,39 @@ fn parse_state(
     }
 
     Ok(internal_id)
+}
+
+fn parse_root_slot_definitions(root: &XmlNode) -> Vec<SlotDefinitionDto> {
+    let mut definitions = Vec::new();
+    for metadata in root.direct_children("metadata") {
+        for slots in metadata.direct_children("slots") {
+            for slot in slots.direct_children("slot") {
+                let xpath = slot.attr("xpath").unwrap_or("").trim();
+                if xpath.is_empty() || definitions.iter().any(|item: &SlotDefinitionDto| item.xpath == xpath) {
+                    continue;
+                }
+                let positions = slot.direct_children("position")
+                    .filter_map(|position| {
+                        let x = position.attr("x")?.parse::<f64>().ok()?;
+                        let y = position.attr("y")?.parse::<f64>().ok()?;
+                        if !x.is_finite() || !y.is_finite() { return None; }
+                        Some(EditorPositionDto {
+                            x, y,
+                            instance_id: position.attr("instance").map(str::to_string),
+                            clone_type: position.attr("clone").map(str::to_string),
+                        })
+                    })
+                    .collect();
+                definitions.push(SlotDefinitionDto {
+                    xpath: xpath.to_string(),
+                    inherited: slot.attr("inherited") == Some("true"),
+                    type_name: slot.attr("type").unwrap_or("").to_string(),
+                    positions,
+                });
+            }
+        }
+    }
+    definitions
 }
 
 fn parse_root_datamodel(root: &XmlNode) -> (Vec<DataModelEntryDto>, Vec<SlotDeclarationDto>) {

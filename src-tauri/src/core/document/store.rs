@@ -189,6 +189,9 @@ fn command_result(
             .collect::<Vec<_>>()
     });
 
+    let slot_definitions = changes.slot_definitions_changed.then(|| {
+        stored.workflow.slot_definitions.iter().map(|slot| slot.to_dto()).collect::<Vec<_>>()
+    });
     let patch = WorkflowPatchDto {
         metadata: WorkflowMetadataPatchDto {
             name: stored.workflow.name.clone(),
@@ -205,6 +208,7 @@ fn command_result(
         removed_transition_ids,
         data_model,
         slot_declarations,
+        slot_definitions,
         parallel_lane_updates: changes.parallel_lane_updates,
     };
 
@@ -861,6 +865,7 @@ mod tests {
                         xpath: "/manual".into(),
                         inherited: false,
                     }],
+                    slot_definitions: None,
                 },
             )
             .unwrap();

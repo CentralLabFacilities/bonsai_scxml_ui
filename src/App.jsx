@@ -511,6 +511,7 @@ function AppContent() {
     edges,
     globalDataModel,
     manualSlots,
+    slotNodes,
     setNodes,
     setEdges,
     updateGraph,

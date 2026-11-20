@@ -58,6 +58,17 @@ pub(crate) fn build_workflow_from_editor(
         .find(|state| state.is_initial)
         .or_else(|| root_nodes.first().copied());
 
+    let mut declarations = build_slot_declarations(request);
+    let mut inherited_paths = declarations.iter().filter(|slot| slot.inherited)
+        .map(|slot| slot.xpath.clone()).collect::<HashSet<_>>();
+    let mut definitions = request.slot_definitions.clone();
+    inherited_paths.extend(definitions.iter().filter(|slot| slot.inherited).map(|slot| slot.xpath.clone()));
+    for declaration in &mut declarations {
+        declaration.inherited |= inherited_paths.contains(&declaration.xpath);
+    }
+    for definition in &mut definitions {
+        definition.inherited |= inherited_paths.contains(&definition.xpath);
+    }
     Workflow::from_dto(WorkflowDto {
         name: None,
         initial_state_id: root_initial.map(|state| state.id.clone()),
@@ -77,7 +88,8 @@ pub(crate) fn build_workflow_from_editor(
                 expression: entry.expression.clone(),
             })
             .collect(),
-        slot_declarations: build_slot_declarations(request),
+        slot_declarations: declarations,
+        slot_definitions: definitions,
     })
 }
 

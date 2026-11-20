@@ -586,6 +586,22 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
       }
     });
 
+  const savedSlotDefinitions = directChildren
+    .filter((child) => child.localName === "metadata")
+    .flatMap((metadata) => Array.from(metadata.children || []).filter((child) => child.localName === "slots"))
+    .flatMap((container) => Array.from(container.children || []).filter((child) => child.localName === "slot"))
+    .map((slot) => ({
+      xpath: slot.getAttribute("xpath") || "",
+      type: slot.getAttribute("type") || "Unknown",
+      inherited: slot.getAttribute("inherited") === "true",
+      positions: Array.from(slot.children || []).filter((child) => child.localName === "position")
+        .map((position) => ({
+          x: Number(position.getAttribute("x")), y: Number(position.getAttribute("y")),
+          instanceId: position.getAttribute("instance") || "",
+          cloneType: position.getAttribute("clone") || "",
+        })).filter((position) => Number.isFinite(position.x) && Number.isFinite(position.y)),
+    })).filter((slot) => normalizeSlotPath(slot.xpath));
+
   const rootDataModel = directChildren.find((c) => c.localName === "datamodel");
 
   if (rootDataModel) {
@@ -626,6 +642,16 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
         });
       }
     });
+  }
+
+  const inheritedPaths = new Set([
+    ...parsedSlots.filter((slot) => slot.inherited).map((slot) => normalizeSlotPath(slot.xpath)),
+    ...savedSlotDefinitions.filter((slot) => slot.inherited).map((slot) => normalizeSlotPath(slot.xpath)),
+  ]);
+  for (const slot of parsedSlots) {
+    if (inheritedPaths.has(normalizeSlotPath(slot.xpath))) {
+      slot.inherited = { state: slot.state, xpath: slot.xpath };
+    }
   }
 
   const slotDeclarationAppliesToSkill = (slot, fullSkillName, baseSkillName) =>
@@ -1720,10 +1746,38 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
       if (!bindingTypes.has(path)) bindingTypes.set(path, slot.type);
     }
   }
+  const importedSlotNodeIds = new Set();
+  const editorSlotNodes = [];
+  for (const slot of savedSlotDefinitions) {
+    const path = normalizeSlotPath(slot.xpath);
+    const canonicalId = `slot-${path}`;
+    (slot.positions.length ? slot.positions : []).forEach((position, index) => {
+      const clone = position.cloneType === "slot";
+      const id = clone ? (position.instanceId || `${canonicalId}-clone-${index}`) : canonicalId;
+      if (importedSlotNodeIds.has(id)) return;
+      importedSlotNodeIds.add(id);
+      editorSlotNodes.push({
+        id, type: "slot", position: { x: position.x, y: position.y },
+        data: {
+          path: `/${path}`, label: `/${path}`, slotType: slot.type,
+          currentMachineInherited: slot.inherited,
+          ...(clone ? { isSlotClone: true, cloneOfNodeId: canonicalId } : {}),
+        },
+      });
+    });
+  }
+  const declaredPaths = new Set(parsedSlots.map((slot) => normalizeSlotPath(slot.xpath)));
+  const metadataOnlySlots = savedSlotDefinitions.filter((slot) => !declaredPaths.has(normalizeSlotPath(slot.xpath)))
+    .map((slot, index) => ({
+      id: `editor-slot-${index}`, path: `/${normalizeSlotPath(slot.xpath)}`, key: "", state: "",
+      type: slot.type, slotKind: slot.inherited ? "inheritSlot" : "slot",
+      inherited: slot.inherited ? { xpath: `/${normalizeSlotPath(slot.xpath)}` } : null,
+    }));
   return {
     nodes: finalNodes,
     edges: finalEdges,
-    manualSlots: parsedSlots
+    editorSlotNodes,
+    manualSlots: [...parsedSlots
       .filter((slot) => normalizeSlotPath(slot.xpath))
       .map((slot, index) => {
         const cleanPath = normalizeSlotPath(slot.xpath);
@@ -1738,7 +1792,7 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
           slotKind: slot.inherited ? "inheritSlot" : "slot",
           inherited: slot.inherited ? { ...slot.inherited, xpath: path } : null,
         };
-      }),
+      }), ...metadataOnlySlots],
     globalDataModel: globalDataEntries,
     parameterErrors,
   };

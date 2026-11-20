@@ -9,6 +9,7 @@ pub(crate) struct Workflow {
     pub transitions: Vec<Transition>,
     pub data_model: Vec<DataModelEntry>,
     pub slot_declarations: Vec<SlotDeclaration>,
+    pub slot_definitions: Vec<SlotDefinition>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +87,14 @@ pub(crate) struct SlotDeclaration {
     pub state: String,
     pub xpath: String,
     pub inherited: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SlotDefinition {
+    pub xpath: String,
+    pub type_name: String,
+    pub inherited: bool,
+    pub positions: Vec<EditorPosition>,
 }
 
 #[derive(Debug, Clone, Default)]

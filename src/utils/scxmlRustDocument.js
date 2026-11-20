@@ -218,6 +218,16 @@ export const workflowDtoToScxmlDocument = (workflow) => {
   };
 
   const rootChildren = [];
+  const slotDefinitions = Array.isArray(workflow?.slotDefinitions) ? workflow.slotDefinitions : [];
+  if (slotDefinitions.length > 0) {
+    rootChildren.push(xmlNode("metadata", {}, [xmlNode("slots", {}, slotDefinitions.map((slot) =>
+      xmlNode("slot", { xpath: slot.xpath, type: slot.typeName, inherited: String(Boolean(slot.inherited)) },
+        (slot.positions || []).map((position) => xmlNode("position", {
+          x: position.x, y: position.y,
+          instance: position.instanceId || undefined,
+          clone: position.cloneType || undefined,
+        }, [], "editor:position")), "editor:slot")), "editor:slots")], "editor:metadata"));
+  }
   const rootDatamodel = buildRootDatamodelNode(workflow);
   if (rootDatamodel) rootChildren.push(rootDatamodel);
   (childrenByParent.get(null) || []).forEach((state) => {

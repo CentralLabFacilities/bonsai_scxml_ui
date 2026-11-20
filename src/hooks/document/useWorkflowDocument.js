@@ -381,7 +381,7 @@ export function useWorkflowDocument({
           document: {
             nodes: parsedNodes,
             edges: parsed.edges,
-            slotNodes: [],
+            slotNodes: parsed.editorSlotNodes || [],
             slotEdges: [],
             manualSlots: parsed.manualSlots || [],
             globalDataModel: parsed.globalDataModel,
@@ -455,7 +455,7 @@ export function useWorkflowDocument({
             });
             if (!installed) return null;
             if (getTabSnapshot()?.id === target.id) {
-              checkSlotConnection(imported.document.nodes, [], imported.editorSlotNodes);
+              checkSlotConnection(imported.document.nodes, imported.document.manualSlots, imported.editorSlotNodes);
             }
             notifyFileValidationErrors(notify, fileName, imported.fileValidationProblems);
             if (imported.parameterErrors.length > 0) {

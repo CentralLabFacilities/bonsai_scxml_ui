@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use super::{
     Assignment, AssignmentDto, DataModelEntry, DataModelEntryDto, EditorEdgeTarget,
     EditorEdgeTargetDto, EditorMetadata, EditorMetadataDto, EditorPosition, EditorPositionDto,
-    ExitEvent, ExitEventDto, Parameter, ParameterDto, Slot, SlotDeclaration, SlotDeclarationDto,
+    ExitEvent, ExitEventDto, Parameter, ParameterDto, Slot, SlotDeclaration, SlotDeclarationDto, SlotDefinition, SlotDefinitionDto,
     SlotDto, State, StateId, StateKind, StateKindDto, Transition, TransitionDto, TransitionSource,
     TransitionSourceDto, Workflow, WorkflowDto,
 };
@@ -31,6 +31,12 @@ impl Workflow {
             transitions.push(Transition::from_dto(transition));
         }
 
+        let mut seen_slot_paths = HashSet::new();
+        for definition in &dto.slot_definitions {
+            if definition.xpath.trim().is_empty() || !seen_slot_paths.insert(definition.xpath.clone()) {
+                return Err(format!("Duplicate or empty slot XPath '{}' in editor metadata", definition.xpath));
+            }
+        }
         Ok(Self {
             name: dto.name,
             initial_state_id: dto.initial_state_id.map(StateId::from),
@@ -47,6 +53,7 @@ impl Workflow {
                 .into_iter()
                 .map(SlotDeclaration::from_dto)
                 .collect(),
+            slot_definitions: dto.slot_definitions.into_iter().map(SlotDefinition::from_dto).collect(),
         })
     }
 
@@ -66,6 +73,7 @@ impl Workflow {
                 .iter()
                 .map(SlotDeclaration::to_dto)
                 .collect(),
+            slot_definitions: self.slot_definitions.iter().map(SlotDefinition::to_dto).collect(),
         }
     }
 }
@@ -272,6 +280,26 @@ impl SlotDeclaration {
     }
 }
 
+impl SlotDefinition {
+    fn from_dto(dto: SlotDefinitionDto) -> Self {
+        Self {
+            xpath: dto.xpath,
+            type_name: dto.type_name,
+            inherited: dto.inherited,
+            positions: dto.positions.into_iter().map(EditorPosition::from_dto).collect(),
+        }
+    }
+
+    pub(crate) fn to_dto(&self) -> SlotDefinitionDto {
+        SlotDefinitionDto {
+            xpath: self.xpath.clone(),
+            type_name: self.type_name.clone(),
+            inherited: self.inherited,
+            positions: self.positions.iter().map(EditorPosition::to_dto).collect(),
+        }
+    }
+}
+
 impl Parameter {
     fn from_dto(dto: ParameterDto) -> Self {
         Self {
@@ -373,7 +401,7 @@ impl EditorMetadata {
 }
 
 impl EditorPosition {
-    fn from_dto(dto: EditorPositionDto) -> Self {
+    pub(crate) fn from_dto(dto: EditorPositionDto) -> Self {
         Self {
             x: dto.x,
             y: dto.y,
@@ -467,6 +495,7 @@ mod tests {
                 expression: "'hello'".into(),
             }],
             slot_declarations: vec![],
+            slot_definitions: vec![],
         };
 
         let workflow = Workflow::from_dto(dto.clone()).unwrap();

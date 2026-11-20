@@ -90,6 +90,7 @@ pub(crate) fn serialize_scxml(workflow: &Workflow) -> Result<String, String> {
     output.push_str(">\n\n");
 
     render_root_datamodel(workflow, &mut output);
+    render_editor_slots(workflow, &mut output);
 
     let mut visiting = HashSet::new();
     for state in workflow
@@ -123,6 +124,31 @@ fn validate_parent_links(
     Ok(())
 }
 
+fn render_editor_slots(workflow: &Workflow, output: &mut String) {
+    if workflow.slot_definitions.is_empty() { return; }
+    output.push_str("    <editor:metadata>\n        <editor:slots>\n");
+    for slot in &workflow.slot_definitions {
+        if slot.xpath.trim().is_empty() { continue; }
+        output.push_str(&format!(
+            "            <editor:slot xpath=\"{}\" inherited=\"{}\" type=\"{}\">\n",
+            escape_attr(&slot.xpath), slot.inherited, escape_attr(&slot.type_name),
+        ));
+        for position in &slot.positions {
+            output.push_str(&format!("                <editor:position x=\"{}\" y=\"{}\"",
+                position.x, position.y));
+            if let Some(id) = position.instance_id.as_deref().filter(|s| !s.is_empty()) {
+                output.push_str(&format!(" instance=\"{}\"", escape_attr(id)));
+            }
+            if let Some(kind) = position.clone_type.as_deref().filter(|s| !s.is_empty()) {
+                output.push_str(&format!(" clone=\"{}\"", escape_attr(kind)));
+            }
+            output.push_str("/>\n");
+        }
+        output.push_str("            </editor:slot>\n");
+    }
+    output.push_str("        </editor:slots>\n    </editor:metadata>\n");
+}
+
 fn render_root_datamodel(workflow: &Workflow, output: &mut String) {
     // The editor has historically emitted a root <datamodel> even when it is
     // empty. Keep that stable for desktop Rust serialization so a save does not
@@ -130,13 +156,18 @@ fn render_root_datamodel(workflow: &Workflow, output: &mut String) {
     output.push_str("    <datamodel>\n");
 
     let render_slots = |output: &mut String| {
-        if workflow.slot_declarations.is_empty() {
-            return;
-        }
+        let valid = workflow.slot_declarations.iter().filter(|slot|
+            !slot.key.trim().is_empty() && !slot.state.trim().is_empty() && !slot.xpath.trim().is_empty()
+        ).collect::<Vec<_>>();
+        if valid.is_empty() { return; }
+        let mut inherited_paths = valid.iter().filter(|slot| slot.inherited)
+            .map(|slot| slot.xpath.as_str()).collect::<HashSet<_>>();
+        inherited_paths.extend(workflow.slot_definitions.iter().filter(|slot| slot.inherited)
+            .map(|slot| slot.xpath.as_str()));
         output.push_str("        <data id=\"#_SLOTS\">\n");
         output.push_str("            <slots>\n");
-        for slot in &workflow.slot_declarations {
-            let tag = if slot.inherited {
+        for slot in valid {
+            let tag = if slot.inherited || inherited_paths.contains(slot.xpath.as_str()) {
                 "inheritSlot"
             } else {
                 "slot"

@@ -61,6 +61,16 @@ pub(super) fn build_slot_declarations(request: &EditorExportRequestDto) -> Vec<S
         }
     }
 
+    // One XPath defines one slot within the source SCXML. A single inherited
+    // declaration makes all bindings to that XPath inherited, regardless of
+    // the order in which skills were visited.
+    let inherited_paths: HashSet<String> = result.iter().filter(|slot| slot.inherited)
+        .map(|slot| slot.xpath.clone()).collect();
+    for slot in &mut result {
+        slot.inherited |= inherited_paths.contains(&slot.xpath);
+    }
+    let mut canonical_seen = HashSet::new();
+    result.retain(|slot| canonical_seen.insert((slot.key.clone(), slot.state.clone(), slot.xpath.clone())));
     result
 }
 

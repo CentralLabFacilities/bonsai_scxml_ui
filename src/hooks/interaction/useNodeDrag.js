@@ -2,8 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { resolveCollisionScope } from "../../utils/nodeCollisions";
 import { cleanEventsForDeletedStates } from "../../utils/transitionDeletion";
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
-import { createEditorNodeIndex } from "../../utils/editorGraph";
-import { withoutDeletedSkillDeclarations } from "../../utils/slotDeletion.js";
+import { createEditorNodeIndex, preserveSlotsAfterSkillDeletion } from "../../utils/editorGraph";
 import {
   findParallelLaneSkillConflicts,
   describeParallelLaneSkillConflict,
@@ -376,13 +375,13 @@ export function useNodeDrag({
               .filter((sourceId) => sourceId && !idsToDelete.has(sourceId)),
           ),
         );
-        const currentManualSlots = getDocumentSnapshot?.()?.manualSlots || [];
-        const cleanedManualSlots = withoutDeletedSkillDeclarations(currentManualSlots, currentNodes, idsToDelete);
         const removedSemanticNodes = currentNodes.filter(
           (candidate) =>
             idsToDelete.has(candidate.id) && !candidate.data?.isSkillClone && !candidate.data?.isStateClone,
         );
-        const refreshSlots = cleanedManualSlots !== currentManualSlots || removedSemanticNodes.some(
+        const currentManualSlots = getDocumentSnapshot?.()?.manualSlots || [];
+        const retainedSlots = preserveSlotsAfterSkillDeletion(currentManualSlots, currentNodes, idsToDelete);
+        const refreshSlots = retainedSlots !== currentManualSlots || removedSemanticNodes.some(
           (candidate) =>
             (candidate.data?.inSlots || []).some((slot) => slot?.path) ||
             (candidate.data?.outSlots || []).some((slot) => slot?.path) ||
@@ -427,8 +426,8 @@ export function useNodeDrag({
               nodes: nextNodes,
               edges: nextEdges,
               slotEdges: nextSlotEdges,
-              slotNodes: currentSlotNodes.filter((slotNode) => connectedNodeIds.has(slotNode.id)),
-              manualSlots: cleanedManualSlots,
+              slotNodes: currentSlotNodes,
+              manualSlots: retainedSlots,
             };
           },
         );

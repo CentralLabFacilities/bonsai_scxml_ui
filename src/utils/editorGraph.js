@@ -310,6 +310,100 @@ export const normalizeSlotPath = (path) =>
     .trim()
     .replace(/^\/+/, "");
 
+// A slot definition survives removing its last skill binding. Keep it in
+// the existing manualSlots collection as editor-only metadata (empty key/state);
+// never emit it as a malformed #_SLOTS declaration.
+export const preserveUnboundSlotPaths = (manualSlots = [], slots = []) => {
+  const next = [...manualSlots];
+  const known = new Map(next.map((slot, index) => [normalizeSlotPath(slot?.inherited?.xpath || slot?.path), index]));
+  let changed = false;
+  for (const slot of slots) {
+    const path = normalizeSlotPath(slot?.inherited?.xpath || slot?.path || slot?.xpath);
+    if (!path) continue;
+    const inherited = Boolean(slot?.inherited) || slot?.slotKind === "inheritSlot";
+    const existingIndex = known.get(path);
+    if (existingIndex !== undefined) {
+      // Inheritance is uniform by XPath, including when the inherited binding
+      // is the one being deleted and a normal binding survives.
+      const existing = next[existingIndex];
+      if (inherited && !existing?.inherited && existing?.slotKind !== "inheritSlot") {
+        next[existingIndex] = {
+          ...existing,
+          slotKind: "inheritSlot",
+          inherited: { xpath: `/${path}` },
+        };
+        changed = true;
+      }
+      continue;
+    }
+    known.set(path, next.length);
+    next.push({
+      id: `unused-slot-${path}`, path: `/${path}`, key: "", state: "",
+      type: slot?.type || "Unknown", slotKind: inherited ? "inheritSlot" : "slot",
+      inherited: inherited ? { xpath: `/${path}` } : null,
+    });
+    changed = true;
+  }
+  return changed ? next : manualSlots;
+};
+
+// Disconnecting an edge removes its SCXML binding, never the slot. An imported
+// declaration is not an independent owner: it must not reappear in the next
+// full slot synchronization after the corresponding skill request is cleared.
+export const preserveSlotsAfterBindingRemoval = (manualSlots = [], beforeNodes = [], afterNodes = [], removedEdges = []) => {
+  const oldById = new Map(beforeNodes.map((node) => [node.id, node]));
+  const disconnected = removedEdges.map((edge) => {
+    const access = edge.data?.access;
+    const stateId = edge.data?.skillNodeId || (access === "read" ? edge.target : edge.source);
+    const node = oldById.get(stateId);
+    const slot = (access === "read" ? node?.data?.inSlots : node?.data?.outSlots)?.[Number(edge.data?.slotIndex)];
+    return { node, key: String(slot?.key || "").trim(), path: normalizeSlotPath(slot?.inherited?.xpath || slot?.path), inherited: Boolean(slot?.inherited) };
+  }).filter((binding) => binding.node && binding.key && binding.path);
+  if (!disconnected.length) return preserveUnboundSlotPaths(manualSlots, removedEdges.map((edge) => ({ path: edge.data?.path })));
+  const hasMatchingBinding = (node, key, path) =>
+    [...(node.data?.inSlots || []), ...(node.data?.outSlots || [])].some((slot) =>
+      String(slot.key || "").trim() === key && normalizeSlotPath(slot?.inherited?.xpath || slot?.path) === path);
+  const remaining = manualSlots.filter((declaration) => {
+    const key = String(declaration?.key || "").trim();
+    const path = normalizeSlotPath(declaration?.inherited?.xpath || declaration?.path);
+    const state = String(declaration?.state || declaration?.inherited?.state || "").trim();
+    if (!state || state === "*" || !key || !path) return true;
+    const removed = disconnected.some(({ node, key: oldKey, path: oldPath }) =>
+      oldKey === key && oldPath === path &&
+      [node.id, node.data?.label, node.data?.fullSkillName,
+       String(node.data?.fullSkillName || "").split("#")[0]].includes(state));
+    if (!removed) return true;
+    return afterNodes.some((node) =>
+      [node.id, node.data?.label, node.data?.fullSkillName,
+       String(node.data?.fullSkillName || "").split("#")[0]].includes(state) &&
+      hasMatchingBinding(node, key, path));
+  });
+  return preserveUnboundSlotPaths(remaining, disconnected);
+};
+
+export const preserveSlotsAfterSkillDeletion = (manualSlots = [], nodes = [], removedIds = new Set()) => {
+  const removed = removedIds instanceof Set ? removedIds : new Set(removedIds);
+  const semantic = (node) => !node?.data?.isSkillClone && !node?.data?.isStateClone;
+  const deleted = nodes.filter((node) => removed.has(node.id) && semantic(node));
+  if (!deleted.length) return manualSlots;
+  const names = (node) => {
+    const fullName = String(node.data?.fullSkillName || "").trim();
+    return [node.id, node.data?.label, fullName, fullName.includes("#") ? fullName.split("#")[0] : null]
+      .map((name) => String(name || "").trim()).filter(Boolean);
+  };
+  const deletedNames = new Set(deleted.flatMap(names));
+  const livingNames = new Set(nodes.filter((node) => !removed.has(node.id) && semantic(node)).flatMap(names));
+  const bindings = deleted.flatMap((node) => [...(node.data?.inSlots || []), ...(node.data?.outSlots || [])]);
+  const removedDeclarations = [];
+  const surviving = manualSlots.filter((slot) => {
+    const owner = String(slot?.state || slot?.inherited?.state || "").trim();
+    if (!owner || owner === "*" || livingNames.has(owner) || !deletedNames.has(owner)) return true;
+    removedDeclarations.push(slot);
+    return false;
+  });
+  return preserveUnboundSlotPaths(surviving, [...bindings, ...removedDeclarations]);
+};
+
 export const normalizeSlotType = (type) =>
   String(type || "")
     .trim()

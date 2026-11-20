@@ -6,6 +6,8 @@ import { Button, IconButton, Select, TextInput } from "../ui/index.js";
 function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
   const [path, setPath] = useState("");
   const [isInherited, setIsInherited] = useState(false);
+  const [slotType, setSlotType] = useState("Unknown");
+  const [creationError, setCreationError] = useState("");
   const [selectedSkillNodeId, setSelectedSkillNodeId] = useState("");
   const [linkedSkillSlotId, setLinkedSkillSlotId] = useState("");
   const skillInputRef = useRef(null);
@@ -47,6 +49,8 @@ function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
   const resetAndClose = () => {
     setPath("");
     setIsInherited(false);
+    setSlotType("Unknown");
+    setCreationError("");
     setSelectedSkillNodeId("");
     setLinkedSkillSlotId("");
     onClose();
@@ -61,22 +65,25 @@ function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
     event.preventDefault();
 
     const cleanPath = path.trim();
-    if (!cleanPath || !linkedSkillSlot) return;
+    if (!cleanPath) return;
 
-    onCreate({
+    const created = onCreate({
       path: cleanPath,
-      type: linkedSkillSlot.type,
+      type: linkedSkillSlot?.type || slotType,
       // Binding identity must accompany its path into the SCXML exporter.
-      key: linkedSkillSlot.key,
+      key: linkedSkillSlot?.key || "",
       isInherited,
       inheritedFrom: "",
-      linkedSkillSlot: {
+      linkedSkillSlot: linkedSkillSlot ? {
         nodeId: linkedSkillSlot.nodeId,
         access: linkedSkillSlot.access,
         slotIndex: linkedSkillSlot.slotIndex,
-      },
+      } : null,
     });
-
+    if (!created) {
+      setCreationError("This XPath already exists, or the selected skill binding is no longer valid.");
+      return;
+    }
     resetAndClose();
   };
 
@@ -109,11 +116,9 @@ function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
               className="skill-select"
               value={selectedSkillNodeId}
               onChange={handleSkillChange}
-              disabled={skillOptions.length === 0}
+              disabled={false}
             >
-              <option value="" disabled>
-                {skillOptions.length > 0 ? "Select a skill" : "No available skill slots"}
-              </option>
+              <option value="">No skill (unconnected slot)</option>
               {skillOptions.map((option) => (
                 <option key={option.nodeId} value={option.nodeId}>
                   {option.nodeLabel}
@@ -140,7 +145,13 @@ function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
               ))}
             </Select>
             {linkedSkillSlot && <span className="slot-create-modal-hint">Type: {linkedSkillSlot.type}</span>}
+            {!selectedSkillNodeId && <span className="slot-create-modal-hint">Optional — connect a skill later.</span>}
           </label>
+
+          {!linkedSkillSlot && <label className="slot-create-modal-label">
+            Type (editor only)
+            <TextInput type="text" value={slotType} onChange={(event) => setSlotType(event.target.value)} />
+          </label>}
 
           <label className="slot-create-modal-label">
             Path
@@ -158,6 +169,8 @@ function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
             Inherited slot
           </label>
 
+          {creationError && <p role="alert" className="slot-create-modal-hint">{creationError}</p>}
+
           <div className="slot-create-modal-footer">
             <Button className="menu-button" onClick={resetAndClose}>
               Cancel
@@ -166,7 +179,7 @@ function CreateSlotForm({ onClose, onCreate, skillSlotOptions = [] }) {
               type="submit"
               variant="primary"
               className="menu-button highlight-save-button"
-              disabled={!path.trim() || !linkedSkillSlot}
+              disabled={!path.trim() || (selectedSkillNodeId && !linkedSkillSlot)}
             >
               Create
             </Button>

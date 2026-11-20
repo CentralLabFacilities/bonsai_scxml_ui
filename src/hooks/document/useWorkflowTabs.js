@@ -25,14 +25,23 @@ const copyViewport = (viewport) =>
     : null;
 
 const hasSaveablePatch = (snapshot, patch) =>
-  ["nodes", "edges", "manualSlots", "globalDataModel"].some(
+  ["nodes", "edges", "manualSlots", "slotNodes", "globalDataModel"].some(
     (key) => Object.hasOwn(patch, key) && patch[key] !== snapshot[key],
   );
 
 const sameDocumentInputs = (previous, next) => {
   if (!previous || previous.manualSlots !== next.manualSlots || previous.globalDataModel !== next.globalDataModel)
     return false;
-  if (previous.nodes.length !== next.nodes.length || previous.edges.length !== next.edges.length) return false;
+  if (previous.nodes.length !== next.nodes.length || previous.edges.length !== next.edges.length ||
+      previous.slotNodes.length !== next.slotNodes.length) return false;
+  const sameSlots = previous.slotNodes.every((slot, index) => {
+    const other = next.slotNodes[index];
+    return slot === other || (slot.id === other.id &&
+      slot.position?.x === other.position?.x && slot.position?.y === other.position?.y &&
+      slot.data?.path === other.data?.path && slot.data?.slotType === other.data?.slotType &&
+      Boolean(slot.data?.currentMachineInherited) === Boolean(other.data?.currentMachineInherited));
+  });
+  if (!sameSlots) return false;
   return (
     previous.nodes.every((node, index) => {
       const other = next.nodes[index];
@@ -248,12 +257,12 @@ export function useWorkflowTabs({
   }));
   const projection = useMemo(() => {
     if (isDraggingNode) return null;
-    const inputs = { nodes, edges, manualSlots, globalDataModel };
+    const inputs = { nodes, edges, slotNodes, manualSlots, globalDataModel };
     // Selection and measurements replace objects without changing the file.
     return lastFingerprint.tabId === activeTabId && sameDocumentInputs(lastFingerprint.inputs, inputs)
       ? lastFingerprint
       : { tabId: activeTabId, value: getWorkflowDocumentFingerprint(inputs), inputs };
-  }, [isDraggingNode, activeTabId, nodes, edges, manualSlots, globalDataModel, lastFingerprint]);
+  }, [isDraggingNode, activeTabId, nodes, edges, slotNodes, manualSlots, globalDataModel, lastFingerprint]);
   const fingerprint = projection?.value ?? null;
   if (projection && projection !== lastFingerprint) setLastFingerprint(projection);
   const activeStoredTab = storedTabs.find((tab) => tab.id === activeTabId);
