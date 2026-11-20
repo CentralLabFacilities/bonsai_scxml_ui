@@ -63,4 +63,17 @@ export const logEditorQueueWait = (label, enqueuedAt, details = null) => {
   return durationMs;
 };
 
+/**
+ * Report the existing React Profiler's render-phase duration for the canvas.
+ * This is CPU rendering work, NOT input-to-paint latency. Uses the same slow
+ * threshold / BONSAI_PERF opt-in as the other editor measurements and does
+ * not accumulate per-frame samples or schedule React state updates.
+ */
+export const logEditorReactCommit = (id, phase, actualDuration, baseDuration) => {
+  if (!Number.isFinite(actualDuration) || !shouldLog(actualDuration)) return;
+  log(`React ${id} ${phase}`, actualDuration, {
+    baseDurationMs: Number.isFinite(baseDuration) ? Number(baseDuration.toFixed(1)) : undefined,
+  });
+};
+
 export const editorPerfNow = now;

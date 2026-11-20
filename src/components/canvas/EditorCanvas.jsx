@@ -19,6 +19,7 @@ import {
 } from "../../utils/editorGraph";
 import { boundaryTransitionKeys, buildBoundaryHelperIndex } from "../../utils/transitionBoundaryHighlight.js";
 import { traceResizeSnapshot } from "../../utils/resizeDiagnostics.js";
+import { logEditorReactCommit } from "../../utils/editorPerf.js";
 import {
   beginDragTrace,
   endDragTrace,
@@ -214,6 +215,10 @@ export default function EditorCanvas({
     traceDragCanvasGraph(documentKey, visibleNodes, visibleEdges, isDraggingNode);
   }, [documentKey, visibleNodes, visibleEdges, isDraggingNode]);
   const handleCanvasProfile = useCallback((id, phase, duration, baseDuration) => {
+    // Reuse the profiler already wrapped around React Flow. The existing
+    // drag trace measures gestures; this exposes slow commits during ordinary
+    // create/delete, slot changes, loading and mode switching as well.
+    logEditorReactCommit(id, phase, duration, baseDuration);
     traceDragReactCommit(id, phase, duration, baseDuration);
   }, []);
   // Read-only: tell the resize trace what React Flow actually receives.

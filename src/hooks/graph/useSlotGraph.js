@@ -194,25 +194,71 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
       metrics.slots = usedPaths.size;
       const generatedSlotNodes = [];
       let index = 0;
-      const existingSlotEdgeByKey = new Map();
+      // A binding's array index is also used by its React Flow handle, but it
+      // is NOT its identity. Removing an earlier binding shifts the indices.
+      // Match the surviving binding before reusing edge IDs, clone endpoints,
+      // selection and control points; otherwise they can migrate to the wrong
+      // slot after a delete/reorder. Keep index matching only as a legacy
+      // fallback for edits that change a binding's XPath or key.
+      const existingSlotEdgesByGroup = new Map();
       (activeSlotEdges || []).forEach((edge) => {
         if (edge.data?.edgeKind !== "slot") return;
-
-        if (edge.data?.subMachineInherited === true) {
-          existingSlotEdgeByKey.set(
-            `sub:${edge.data?.subMachineNodeId || edge.data?.skillNodeId || (edge.data?.access === "read" ? edge.target : edge.source)}:` +
-              `${edge.data?.access || ""}:${Number(edge.data?.inheritIndex)}`,
-            edge,
-          );
-          return;
-        }
-
-        existingSlotEdgeByKey.set(
-          `skill:${edge.data?.skillNodeId || (edge.data?.access === "read" ? edge.target : edge.source)}:` +
-            `${edge.data?.access || ""}:${Number(edge.data?.slotIndex)}`,
-          edge,
-        );
+        const isSubMachine = edge.data?.subMachineInherited === true;
+        const ownerId = isSubMachine
+          ? edge.data?.subMachineNodeId || edge.data?.skillNodeId ||
+            (edge.data?.access === "read" ? edge.target : edge.source)
+          : edge.data?.skillNodeId || (edge.data?.access === "read" ? edge.target : edge.source);
+        const group = `${isSubMachine ? "sub" : "skill"}:${ownerId}:${edge.data?.access || ""}`;
+        if (!existingSlotEdgesByGroup.has(group)) existingSlotEdgesByGroup.set(group, []);
+        existingSlotEdgesByGroup.get(group).push(edge);
       });
+
+      const matchExistingEdges = (group, bindings, indexField) => {
+        const candidates = existingSlotEdgesByGroup.get(group) || [];
+        const matches = new Array(bindings.length).fill(null);
+        const used = new Set();
+        const active = bindings
+          .map((binding, index) => ({
+            index,
+            path: normalizeSlotPath(binding?.path),
+            key: String(binding?.key || ""),
+          }))
+          .filter(({ path }) => Boolean(path));
+
+        const match = (predicate, sameIndexOnly = false) => {
+          active.forEach(({ index, path, key }) => {
+            if (matches[index]) return;
+            let chosen = null;
+            for (const edge of candidates) {
+              if (used.has(edge) || !predicate(edge, { path, key })) continue;
+              if (Number(edge.data?.[indexField]) === index) {
+                chosen = edge;
+                break;
+              }
+              if (!sameIndexOnly && !chosen) chosen = edge;
+            }
+            if (!chosen) return;
+            matches[index] = chosen;
+            used.add(chosen);
+          });
+        };
+
+        // Existing (new-format) edges retain the binding's skill key. Legacy
+        // edges lack slotKey, so fall back to XPath and then the old index.
+        match((edge, binding) =>
+          Boolean(binding.key) && edge.data?.slotKey === binding.key &&
+          normalizeSlotPath(edge.data?.path) === binding.path,
+        );
+        match((edge, binding) => Boolean(binding.key) && edge.data?.slotKey === binding.key);
+        match((edge, binding) => normalizeSlotPath(edge.data?.path) === binding.path);
+        // Index fallback is safe for legacy edges without a recorded key,
+        // or for bindings whose key remained the same. Do not borrow the
+        // visual layout of a deleted binding for an unrelated new key/path.
+        match((edge, binding) =>
+          !edge.data?.slotKey || !binding.key || edge.data.slotKey === binding.key,
+        true);
+        return matches;
+      };
 
       // Reuse one hierarchy index across all slot placement calculations.
       // Nested graphs previously searched the entire node array once for
@@ -413,18 +459,34 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
       };
 
       const newSlotEdges = [];
+      // Old index-derived IDs may already belong to a surviving binding that
+      // moved to another index. Reserve them before assigning IDs to new
+      // bindings, including multiple keys referencing the same XPath.
+      const reservedEdgeIds = new Set((activeSlotEdges || []).map((edge) => edge.id));
+      const newEdgeIds = new Set();
+      const allocateSlotEdgeId = (baseId) => {
+        let id = baseId;
+        let suffix = 1;
+        while (reservedEdgeIds.has(id) || newEdgeIds.has(id)) {
+          id = `${baseId}-${suffix++}`;
+        }
+        newEdgeIds.add(id);
+        return id;
+      };
       targetNodes.forEach((node) => {
+        const readMatches = matchExistingEdges(`skill:${node.id}:read`, node.data.inSlots || [], "slotIndex");
+        const writeMatches = matchExistingEdges(`skill:${node.id}:write`, node.data.outSlots || [], "slotIndex");
         (node.data.inSlots || []).forEach((inslot, inIndex) => {
           if (inslot.path && inslot.path.trim() !== "") {
             const cleanPath = normalizeSlotPath(inslot.path);
             const slotNodeId = `slot-${cleanPath}`;
-            const existingReadEdge = existingSlotEdgeByKey.get(`skill:${node.id}:read:${inIndex}`);
+            const existingReadEdge = readMatches[inIndex];
 
             const visualSlotNodeId = resolveVisualSlotNodeId(existingReadEdge, slotNodeId);
 
             newSlotEdges.push({
               ...existingReadEdge,
-              id: existingReadEdge?.id || `edge-read-${slotNodeId}-${node.id}-${inIndex}`,
+              id: existingReadEdge?.id || allocateSlotEdgeId(`edge-read-${slotNodeId}-${node.id}-${inIndex}`),
               ...getSlotEdgeEndpoints(node.id, visualSlotNodeId, "read", `slot-skill-read-${inIndex}`),
               type: "smartTransition",
               selected: Boolean(existingReadEdge?.selected),
@@ -442,6 +504,7 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
                 edgeKind: "slot",
                 access: "read",
                 slotIndex: inIndex,
+                slotKey: String(inslot.key || ""),
                 path: cleanPath,
                 skillNodeId: node.id,
                 slotNodeId: visualSlotNodeId,
@@ -456,13 +519,13 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
           if (outslot.path && outslot.path.trim() !== "") {
             const cleanPath = normalizeSlotPath(outslot.path);
             const slotNodeId = `slot-${cleanPath}`;
-            const existingWriteEdge = existingSlotEdgeByKey.get(`skill:${node.id}:write:${outIndex}`);
+            const existingWriteEdge = writeMatches[outIndex];
 
             const visualSlotNodeId = resolveVisualSlotNodeId(existingWriteEdge, slotNodeId);
 
             newSlotEdges.push({
               ...existingWriteEdge,
-              id: existingWriteEdge?.id || `edge-write-${node.id}-${slotNodeId}-${outIndex}`,
+              id: existingWriteEdge?.id || allocateSlotEdgeId(`edge-write-${node.id}-${slotNodeId}-${outIndex}`),
               ...getSlotEdgeEndpoints(node.id, visualSlotNodeId, "write", `slot-skill-write-${outIndex}`),
               type: "smartTransition",
               selected: Boolean(existingWriteEdge?.selected),
@@ -480,6 +543,7 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
                 edgeKind: "slot",
                 access: "write",
                 slotIndex: outIndex,
+                slotKey: String(outslot.key || ""),
                 path: cleanPath,
                 skillNodeId: node.id,
                 slotNodeId: visualSlotNodeId,
@@ -491,7 +555,18 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
         });
 
         if (node.type === "submachine") {
-          (node.data.inheritedSlots || []).forEach((slot, inheritIndex) => {
+          const inheritedSlots = node.data.inheritedSlots || [];
+          const readInheritedMatches = matchExistingEdges(
+            `sub:${node.id}:read`,
+            inheritedSlots.map((slot) => (slot?.access === "read" ? slot : null)),
+            "inheritIndex",
+          );
+          const writeInheritedMatches = matchExistingEdges(
+            `sub:${node.id}:write`,
+            inheritedSlots.map((slot) => (slot?.access === "write" ? slot : null)),
+            "inheritIndex",
+          );
+          inheritedSlots.forEach((slot, inheritIndex) => {
             if (!["read", "write"].includes(slot?.access) || !slot?.path || !String(slot.path).trim()) {
               return;
             }
@@ -500,14 +575,15 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
             const cleanPath = normalizeSlotPath(slot.path);
             const slotNodeId = `slot-${cleanPath}`;
             const handleId = `slot-submachine-${access}-${inheritIndex}`;
-            const existingInheritedEdge = existingSlotEdgeByKey.get(`sub:${node.id}:${access}:${inheritIndex}`);
+            const existingInheritedEdge = (access === "read" ? readInheritedMatches : writeInheritedMatches)[inheritIndex];
 
             const visualSlotNodeId = resolveVisualSlotNodeId(existingInheritedEdge, slotNodeId);
 
             newSlotEdges.push({
               ...existingInheritedEdge,
               deletable: false,
-              id: existingInheritedEdge?.id || `edge-inherited-${access}-${node.id}-${inheritIndex}-${slotNodeId}`,
+              id: existingInheritedEdge?.id ||
+                allocateSlotEdgeId(`edge-inherited-${access}-${node.id}-${inheritIndex}-${slotNodeId}`),
               ...getSlotEdgeEndpoints(node.id, visualSlotNodeId, access, handleId),
               type: "smartTransition",
               selected: Boolean(existingInheritedEdge?.selected),
@@ -531,6 +607,7 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
                 subMachineNodeId: node.id,
                 skillNodeId: node.id,
                 inheritIndex,
+                slotKey: String(slot.key || ""),
                 controlPoints: existingInheritedEdge?.data?.controlPoints || [],
               },
             });
@@ -574,6 +651,7 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
             current.data?.edgeKind === generated.data?.edgeKind &&
             current.data?.access === generated.data?.access &&
             current.data?.slotIndex === generated.data?.slotIndex &&
+            current.data?.slotKey === generated.data?.slotKey &&
             current.data?.path === generated.data?.path &&
             current.data?.skillNodeId === generated.data?.skillNodeId &&
             current.data?.slotNodeId === generated.data?.slotNodeId &&
