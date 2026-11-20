@@ -271,44 +271,73 @@ export const buildRustSlotDefinitions = ({ nodes = [], manualSlots = [], slotNod
 // only canonical semantic states, using the *same* shared-state and skill-clone
 // selection rules as prepareNodesForScxml. A dangling clone retains the legacy
 // exporter behavior (it remains a state until its original is restored).
-export const buildRustSlotStateSnapshots = (nodes = []) => {
-  const normalized = (nodes || []).map(normalizeSharedScxmlStateIdentity);
-  const nodeIds = new Set(normalized.map((node) => node.id));
-  const cloneIds = new Set(normalized
-    .filter((node) => (node.data?.isSkillClone || node.data?.isStateClone) &&
+// Cache ONLY the normalized semantic projection of unchanged editor nodes.
+// The graph still gets scanned on each call so that clone references and the
+// preferred representative of a shared End/Fatal/Nop state are recalculated.
+// A cache belongs to one document bridge, never to the global module.
+export const buildRustSlotStateSnapshots = (nodes = [], cache = null) => {
+  const prior = cache?.entries;
+  const next = cache ? new Map() : null;
+  const records = (nodes || []).map((source) => {
+    const old = prior?.get(source.id);
+    // React Flow may replace a node for a position change while preserving its
+    // semantic data. Parent changes must invalidate the cached representative.
+    const unchanged = old && old.data === source.data && old.type === source.type &&
+      old.parentId === source.parentId;
+    const node = unchanged ? old.node : normalizeSharedScxmlStateIdentity(source);
+    const sharedKey = unchanged ? old.sharedKey : getSharedScxmlStateKey(node);
+    const record = {
+      node,
+      sharedKey,
+      data: source.data,
+      type: source.type,
+      parentId: source.parentId,
+      // Slot arrays are normalized only when this semantic state changes.
+      snapshot: unchanged ? old.snapshot : null,
+    };
+    next?.set(source.id, record);
+    return record;
+  });
+  const nodeIds = new Set(records.map(({ node }) => node.id));
+  const cloneIds = new Set(records
+    .filter(({ node }) => (node.data?.isSkillClone || node.data?.isStateClone) &&
       node.data?.cloneOfNodeId && nodeIds.has(node.data.cloneOfNodeId))
-    .map((node) => node.id));
+    .map(({ node }) => node.id));
 
   // For End/Fatal/forwarding Nop, several editor instances represent one
   // semantic state. Prefer a root-level instance, as the SCXML exporter does.
   const canonicalShared = new Map();
-  for (const node of normalized) {
-    if (cloneIds.has(node.id)) continue;
-    const sharedKey = getSharedScxmlStateKey(node);
-    if (!sharedKey) continue;
+  for (const { node, sharedKey } of records) {
+    if (cloneIds.has(node.id) || !sharedKey) continue;
     const previous = canonicalShared.get(sharedKey);
     if (!previous || (previous.parentId && !node.parentId)) canonicalShared.set(sharedKey, node);
   }
 
-  return normalized
-    .filter((node) => {
-      if (cloneIds.has(node.id)) return false;
-      const sharedKey = getSharedScxmlStateKey(node);
-      return !sharedKey || canonicalShared.get(sharedKey) === node;
-    })
-    .map((node) => {
+  const states = [];
+  for (const record of records) {
+    const { node, sharedKey } = record;
+    if (cloneIds.has(node.id)) continue;
+    if (sharedKey && canonicalShared.get(sharedKey) !== node) continue;
+    if (!record.snapshot) {
       const stateId = String(node.id || "");
       const stateName = getExportFullSkillName(node) || String(node.data?.label || "") || stateId;
-      return {
+      record.snapshot = {
         stateId,
         stateName,
         inputSlots: (node.data?.inSlots || []).map(normalizeSlot),
         outputSlots: (node.data?.outSlots || []).map(normalizeSlot),
       };
-    });
+    }
+    states.push(record.snapshot);
+  }
+  if (cache) cache.entries = next;
+  return states;
 };
 
-export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], slotNodes = [], preparedGraph = null } = {}) => {
+export const buildRustSlotsSnapshot = (
+  { nodes = [], manualSlots = [], slotNodes = [], preparedGraph = null } = {},
+  slotStateCache = null,
+) => {
   // A supplied preparedGraph is already canonical and is reused directly.
   const states = preparedGraph
     ? preparedGraph.nodes.map((node) => {
@@ -320,7 +349,7 @@ export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], slotNodes
           outputSlots: (node?.data?.outSlots || []).map(normalizeSlot),
         };
       })
-    : buildRustSlotStateSnapshots(nodes);
+    : buildRustSlotStateSnapshots(nodes, slotStateCache);
 
   return {
     states,

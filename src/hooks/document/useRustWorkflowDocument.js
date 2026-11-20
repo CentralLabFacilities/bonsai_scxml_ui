@@ -48,8 +48,8 @@ const waitForEditorCommit = () =>
 
 // Measure the full projection (state bindings plus slot definitions) in the
 // running editor, rather than relying on synthetic timing estimates.
-const buildMeasuredSlotSnapshot = (editorState, source) =>
-  measureEditorTask("Build Rust slot snapshot", () => buildRustSlotsSnapshot(editorState), {
+const buildMeasuredSlotSnapshot = (editorState, source, cache = null) =>
+  measureEditorTask("Build Rust slot snapshot", () => buildRustSlotsSnapshot(editorState, cache), {
     source,
     nodes: editorState?.nodes?.length || 0,
     slotNodes: editorState?.slotNodes?.length || 0,
@@ -139,6 +139,9 @@ export function useRustWorkflowDocument({
   // Last ACKNOWLEDGED slot snapshot. Never compare against an optimistic edit
   // that may still be queued or rejected by Rust.
   const lastCommittedSlotSnapshotRef = useRef(null);
+  // Per-document normalization cache. Never share prepared state bindings
+  // between tabs or across a complete Rust document replacement.
+  const slotStateCacheRef = useRef({ entries: new Map() });
 
   useLayoutEffect(() => {
     editorStateRef.current = { nodes, edges, globalDataModel, manualSlots, slotNodes };
@@ -279,6 +282,7 @@ export function useRustWorkflowDocument({
     // A full replacement may be triggered by another semantic command; do not
     // reuse a previous incremental-sync baseline across that boundary.
     lastCommittedSlotSnapshotRef.current = null;
+    slotStateCacheRef.current.entries = new Map();
     // A document replacement changes the semantic validation source even
     // when the React graph happens to preserve object identities.
     setValidationRevision((current) => current + 1);
@@ -739,8 +743,18 @@ export function useRustWorkflowDocument({
   // Pure layout updates need only editor slot definitions, not every skill.
   const commitSlotSnapshot = useCallback(async (snapshot, debugContext = null) => {
     const previous = lastCommittedSlotSnapshotRef.current;
-    const sameBindings = previous &&
-      JSON.stringify(previous.states) === JSON.stringify(snapshot.states) &&
+    // The slot projector keeps each unchanged state's normalized binding
+    // object. Compare those by identity instead of serializing every skill on
+    // each edit, with value equality for newly projected nodes.
+    const sameStates = previous && previous.states.length === snapshot.states.length &&
+      previous.states.every((state, index) => {
+        const next = snapshot.states[index];
+        return state === next || (state.stateId === next.stateId &&
+          state.stateName === next.stateName &&
+          JSON.stringify(state.inputSlots) === JSON.stringify(next.inputSlots) &&
+          JSON.stringify(state.outputSlots) === JSON.stringify(next.outputSlots));
+      });
+    const sameBindings = sameStates &&
       JSON.stringify(previous.extraSlotDeclarations) === JSON.stringify(snapshot.extraSlotDeclarations);
     const sameDefinitions = previous &&
       JSON.stringify(previous.slotDefinitions) === JSON.stringify(snapshot.slotDefinitions);
@@ -771,9 +785,12 @@ export function useRustWorkflowDocument({
         state.stateId === snapshot.states[index].stateId &&
         state.stateName === snapshot.states[index].stateName);
     const changedStates = stableStates
-      ? snapshot.states.filter((state, index) =>
-          JSON.stringify(state.inputSlots) !== JSON.stringify(previous.states[index].inputSlots) ||
-          JSON.stringify(state.outputSlots) !== JSON.stringify(previous.states[index].outputSlots))
+      ? snapshot.states.filter((state, index) => {
+          const previousState = previous.states[index];
+          return state !== previousState && (
+            JSON.stringify(state.inputSlots) !== JSON.stringify(previousState.inputSlots) ||
+            JSON.stringify(state.outputSlots) !== JSON.stringify(previousState.outputSlots));
+        })
       : [];
     const command = isLayoutOnly
       ? { type: "replaceSlotDefinitions", slotDefinitions: snapshot.slotDefinitions }
@@ -826,7 +843,7 @@ export function useRustWorkflowDocument({
         const editorState = editorStateOverride
           ? { ...currentEditorState, ...editorStateOverride }
           : currentEditorState;
-        const slotSnapshot = buildMeasuredSlotSnapshot(editorState, debugContext?.source || "slot-sync");
+        const slotSnapshot = buildMeasuredSlotSnapshot(editorState, debugContext?.source || "slot-sync", slotStateCacheRef.current);
 
         slotDebug("slot-sync: Rust snapshot built", {
           debugContext,
@@ -869,7 +886,7 @@ export function useRustWorkflowDocument({
           parameters: buildRustStateParameters(node.data?.params || []),
         });
         if (generation !== documentGenerationRef.current) return null;
-        return commitSlotSnapshot(buildMeasuredSlotSnapshot(editorState, "state-configuration"), { source: "state-configuration", stateId });
+        return commitSlotSnapshot(buildMeasuredSlotSnapshot(editorState, "state-configuration", slotStateCacheRef.current), { source: "state-configuration", stateId });
       }, generation);
     },
     [applyCommandNow, commitSlotSnapshot, enqueue, syncEditorStateNow],
@@ -914,7 +931,7 @@ export function useRustWorkflowDocument({
 
         if (refreshSlots) {
           const editorState = await getCommittedEditorState();
-          result = await commitSlotSnapshot(buildMeasuredSlotSnapshot(editorState, "state-removal"), { source: "state-removal" }) || result;
+          result = await commitSlotSnapshot(buildMeasuredSlotSnapshot(editorState, "state-removal", slotStateCacheRef.current), { source: "state-removal" }) || result;
         }
 
         const sourceIds = Array.from(
@@ -1042,6 +1059,8 @@ export function useRustWorkflowDocument({
     coalescedSequenceRef.current.clear();
     editorStateSyncBatchRef.current.tail = null;
     readQuerySequenceRef.current.clear();
+    slotStateCacheRef.current.entries = new Map();
+    lastCommittedSlotSnapshotRef.current = null;
   }, []);
 
   return {
