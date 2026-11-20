@@ -46,6 +46,15 @@ const waitForEditorCommit = () =>
     window.requestAnimationFrame(() => resolve());
   });
 
+// Measure the full projection (state bindings plus slot definitions) in the
+// running editor, rather than relying on synthetic timing estimates.
+const buildMeasuredSlotSnapshot = (editorState, source) =>
+  measureEditorTask("Build Rust slot snapshot", () => buildRustSlotsSnapshot(editorState), {
+    source,
+    nodes: editorState?.nodes?.length || 0,
+    slotNodes: editorState?.slotNodes?.length || 0,
+  });
+
 const getCanonicalPatchPolicy = (command) => {
   switch (command?.type) {
     case "setRootInitial":
@@ -817,7 +826,7 @@ export function useRustWorkflowDocument({
         const editorState = editorStateOverride
           ? { ...currentEditorState, ...editorStateOverride }
           : currentEditorState;
-        const slotSnapshot = buildRustSlotsSnapshot(editorState);
+        const slotSnapshot = buildMeasuredSlotSnapshot(editorState, debugContext?.source || "slot-sync");
 
         slotDebug("slot-sync: Rust snapshot built", {
           debugContext,
@@ -860,7 +869,7 @@ export function useRustWorkflowDocument({
           parameters: buildRustStateParameters(node.data?.params || []),
         });
         if (generation !== documentGenerationRef.current) return null;
-        return commitSlotSnapshot(buildRustSlotsSnapshot(editorState), { source: "state-configuration", stateId });
+        return commitSlotSnapshot(buildMeasuredSlotSnapshot(editorState, "state-configuration"), { source: "state-configuration", stateId });
       }, generation);
     },
     [applyCommandNow, commitSlotSnapshot, enqueue, syncEditorStateNow],
@@ -905,7 +914,7 @@ export function useRustWorkflowDocument({
 
         if (refreshSlots) {
           const editorState = await getCommittedEditorState();
-          result = await commitSlotSnapshot(buildRustSlotsSnapshot(editorState), { source: "state-removal" }) || result;
+          result = await commitSlotSnapshot(buildMeasuredSlotSnapshot(editorState, "state-removal"), { source: "state-removal" }) || result;
         }
 
         const sourceIds = Array.from(

@@ -1,4 +1,11 @@
-import { prepareGraphForScxml, prepareNodesForScxml, prepareStateEditorPositionsForScxml } from "./editorScxml.js";
+import {
+  prepareGraphForScxml,
+  prepareNodesForScxml,
+  prepareStateEditorPositionsForScxml,
+  normalizeSharedScxmlStateIdentity,
+  getSharedScxmlStateKey,
+  getExportFullSkillName,
+} from "./editorScxml.js";
 import { createEditorNodeIndex } from "./editorGraph.js";
 import { getConfiguredAssignments } from "./stateActions.js";
 import {
@@ -259,19 +266,61 @@ export const buildRustSlotDefinitions = ({ nodes = [], manualSlots = [], slotNod
   return [...byPath.values()];
 };
 
+// The SCXML exporter prepares expressions, transitions and absolute clone
+// geometry for every state. Slot synchronization needs none of those. Project
+// only canonical semantic states, using the *same* shared-state and skill-clone
+// selection rules as prepareNodesForScxml. A dangling clone retains the legacy
+// exporter behavior (it remains a state until its original is restored).
+export const buildRustSlotStateSnapshots = (nodes = []) => {
+  const normalized = (nodes || []).map(normalizeSharedScxmlStateIdentity);
+  const nodeIds = new Set(normalized.map((node) => node.id));
+  const cloneIds = new Set(normalized
+    .filter((node) => (node.data?.isSkillClone || node.data?.isStateClone) &&
+      node.data?.cloneOfNodeId && nodeIds.has(node.data.cloneOfNodeId))
+    .map((node) => node.id));
+
+  // For End/Fatal/forwarding Nop, several editor instances represent one
+  // semantic state. Prefer a root-level instance, as the SCXML exporter does.
+  const canonicalShared = new Map();
+  for (const node of normalized) {
+    if (cloneIds.has(node.id)) continue;
+    const sharedKey = getSharedScxmlStateKey(node);
+    if (!sharedKey) continue;
+    const previous = canonicalShared.get(sharedKey);
+    if (!previous || (previous.parentId && !node.parentId)) canonicalShared.set(sharedKey, node);
+  }
+
+  return normalized
+    .filter((node) => {
+      if (cloneIds.has(node.id)) return false;
+      const sharedKey = getSharedScxmlStateKey(node);
+      return !sharedKey || canonicalShared.get(sharedKey) === node;
+    })
+    .map((node) => {
+      const stateId = String(node.id || "");
+      const stateName = getExportFullSkillName(node) || String(node.data?.label || "") || stateId;
+      return {
+        stateId,
+        stateName,
+        inputSlots: (node.data?.inSlots || []).map(normalizeSlot),
+        outputSlots: (node.data?.outSlots || []).map(normalizeSlot),
+      };
+    });
+};
+
 export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], slotNodes = [], preparedGraph = null } = {}) => {
-  const exportNodes = preparedGraph?.nodes || prepareNodesForScxml(nodes || []);
-  const states = exportNodes.map((node) => {
-    const stateId = String(node?.id || "");
-    const fullSkillName = String(node?.data?.fullSkillName || "");
-    const label = String(node?.data?.label || "");
-    return {
-      stateId,
-      stateName: fullSkillName || label || stateId,
-      inputSlots: (node?.data?.inSlots || []).map(normalizeSlot),
-      outputSlots: (node?.data?.outSlots || []).map(normalizeSlot),
-    };
-  });
+  // A supplied preparedGraph is already canonical and is reused directly.
+  const states = preparedGraph
+    ? preparedGraph.nodes.map((node) => {
+        const stateId = String(node?.id || "");
+        return {
+          stateId,
+          stateName: String(node?.data?.fullSkillName || node?.data?.label || stateId),
+          inputSlots: (node?.data?.inSlots || []).map(normalizeSlot),
+          outputSlots: (node?.data?.outSlots || []).map(normalizeSlot),
+        };
+      })
+    : buildRustSlotStateSnapshots(nodes);
 
   return {
     states,
