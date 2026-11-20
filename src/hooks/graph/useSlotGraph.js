@@ -5,33 +5,32 @@ import {
   createEditorNodeIndex,
   getSlotEdgeEndpoints,
   isKnownSlotType,
-  isSlotDeletionProtected,
   normalizeSlotPath,
 } from "../../utils/editorGraph";
 import { getAbsoluteNodePosition, getNodeSize } from "../../utils/editorGeometry";
+import { measureEditorTask } from "../../utils/editorPerf.js";
 
 const isSlotCloneNode = (node) =>
   Boolean(node?.type === "slot" && node?.data?.isSlotClone && node?.data?.cloneOfNodeId);
 
-export function useSlotGraph({
-  nodes,
-  manualSlots,
-  slotNodes,
-  slotEdges,
-  setSlotNodes,
-  setSlotEdges,
-  getDocumentSnapshot,
-}) {
+export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
   const checkSlotConnection = useCallback(
     (customNodes = null, customManualSlots = null, customSlotNodes = null, customSlotEdges = null) => {
-      const live = getDocumentSnapshot?.();
-      const targetNodes = Array.isArray(customNodes) ? customNodes : live?.nodes || nodes;
-      const activeManualSlots = customManualSlots !== null ? customManualSlots : live?.manualSlots || manualSlots;
-      const activeSlotNodes = Array.isArray(customSlotNodes) ? customSlotNodes : live?.slotNodes || slotNodes;
-      const activeSlotEdges = Array.isArray(customSlotEdges) ? customSlotEdges : live?.slotEdges || slotEdges;
+      const metrics = {};
+      return measureEditorTask("slot graph rebuild", () => {
+      // Always read the live document. Capturing nodes/slots from React's
+      // render would recreate this callback on every drag frame and cause
+      // downstream hooks to rebind otherwise unchanged editor actions.
+      const live = getDocumentSnapshot();
+      const targetNodes = Array.isArray(customNodes) ? customNodes : live.nodes;
+      const activeManualSlots = customManualSlots !== null ? customManualSlots : live.manualSlots;
+      const activeSlotNodes = Array.isArray(customSlotNodes) ? customSlotNodes : live.slotNodes;
+      const activeSlotEdges = Array.isArray(customSlotEdges) ? customSlotEdges : live.slotEdges;
+      metrics.states = targetNodes?.length || 0;
       if (!targetNodes?.length && !activeManualSlots?.length) {
-        setSlotNodes([]);
-        setSlotEdges([]);
+        updateGraph(({ slotNodes: currentSlotNodes, slotEdges: currentSlotEdges }) =>
+          currentSlotNodes.length || currentSlotEdges.length ? { slotNodes: [], slotEdges: [] } : null,
+        );
         return;
       }
 
@@ -69,7 +68,10 @@ export function useSlotGraph({
         const cleanPath = normalizeSlotPath(s.path);
         if (!cleanPath) return;
         const existing = usedPaths.get(cleanPath) || {};
-        const requiredByChildren = [...(existing.requiredByChildren || [])];
+        // These collections are local to this rebuild; reuse them as accesses
+        // arrive instead of copying all previous accessors for each skill.
+        // A shared slot otherwise incurs quadratic work in its user count.
+        const requiredByChildren = existing.requiredByChildren || [];
 
         if (options.requiredByChild) {
           const requirement = options.requiredByChild;
@@ -105,7 +107,7 @@ export function useSlotGraph({
           }
         }
 
-        const accessNodeIds = new Set(existing.accessNodeIds || []);
+        const accessNodeIds = existing.accessNodeIds || new Set();
         if (options.accessNodeId) {
           accessNodeIds.add(options.accessNodeId);
         }
@@ -135,7 +137,7 @@ export function useSlotGraph({
           // Keep the legacy field for older code / persisted state.
           inherited: currentMachineInherited,
           requiredByChildren,
-          accessNodeIds: [...accessNodeIds],
+          accessNodeIds,
         });
       };
 
@@ -189,6 +191,7 @@ export function useSlotGraph({
         }
       });
 
+      metrics.slots = usedPaths.size;
       const generatedSlotNodes = [];
       let index = 0;
       const existingSlotEdgeByKey = new Map();
@@ -248,27 +251,32 @@ export function useSlotGraph({
         };
       };
 
-      // New slot nodes should appear underneath the skills that access them.
-      // Keep positions of slots the user has already moved. Slots without an
-      // accessor (for example a manually declared unused slot) fall back to
-      // the workflow-wide row below.
-      // user has already moved, but derive the initial row for new slots
-      // from the current workflow bounds.
-      const slotLayoutNodes = targetNodes.filter((node) => node.type !== "parallelLane");
-      const slotLayoutBounds = slotLayoutNodes.reduce(
-        (bounds, node) => {
-          const absolutePosition = getAbsoluteNodePosition(node, targetNodes, graphIndex);
-          const size = getNodeSize(node);
-
-          return {
-            minX: Math.min(bounds.minX, absolutePosition.x),
-            maxBottom: Math.max(bounds.maxBottom, absolutePosition.y + size.height),
+      // Almost every rebuild reuses persisted slot positions. Only calculate
+      // whole-workflow bounds when an unpositioned slot also has no skill
+      // accessor to anchor it. This keeps expensive nested geometry out of
+      // the common case, without changing initial placement.
+      let fallbackBounds = null;
+      const getFallbackPosition = (slotIndex) => {
+        if (!fallbackBounds) {
+          let minX = Infinity;
+          let maxBottom = -Infinity;
+          targetNodes.forEach((node) => {
+            if (node.type === "parallelLane") return;
+            const absolute = getAbsoluteNodePosition(node, targetNodes, graphIndex);
+            const size = getNodeSize(node);
+            minX = Math.min(minX, absolute.x);
+            maxBottom = Math.max(maxBottom, absolute.y + size.height);
+          });
+          fallbackBounds = {
+            x: Number.isFinite(minX) ? minX : 380,
+            y: Number.isFinite(maxBottom) ? maxBottom + 340 : 120,
           };
-        },
-        { minX: Infinity, maxBottom: -Infinity },
-      );
-      const slotSpawnX = Number.isFinite(slotLayoutBounds.minX) ? slotLayoutBounds.minX : 380;
-      const slotSpawnY = Number.isFinite(slotLayoutBounds.maxBottom) ? slotLayoutBounds.maxBottom + 340 : 120;
+        }
+        return {
+          x: fallbackBounds.x + (slotIndex % 3) * 220,
+          y: fallbackBounds.y + Math.floor(slotIndex / 3) * 140,
+        };
+      };
 
       usedPaths.forEach(
         ({ type, inherited, currentMachineInherited, requiredByChildren = [], accessNodeIds = [] }, path) => {
@@ -279,10 +287,7 @@ export function useSlotGraph({
             ...existingSlotNode,
             id: slotNodeId,
             position: existingSlotNode?.position ||
-              getAccessAnchoredSlotPosition(accessNodeIds) || {
-                x: slotSpawnX + (index % 3) * 220,
-                y: slotSpawnY + Math.floor(index / 3) * 140,
-              },
+              getAccessAnchoredSlotPosition([...accessNodeIds]) || getFallbackPosition(index),
             type: "slot",
             data: {
               ...existingSlotNode?.data,
@@ -297,10 +302,12 @@ export function useSlotGraph({
               requiredByChildren,
             },
           };
-          generated.deletable = !isSlotDeletionProtected(generated, {
-            nodes: targetNodes,
-            manualSlots: activeManualSlots,
-          });
+          // These flags were derived from the same manual declarations and
+          // child requirements checked by isSlotDeletionProtected(). Scanning
+          // every skill/sub-SM again for each slot was O(slots × states).
+          generated.deletable = !(
+            currentMachineInherited || inherited || requiredByChildren.length > 0
+          );
           generatedSlotNodes.push(generated);
 
           index++;
@@ -349,7 +356,7 @@ export function useSlotGraph({
       // Reuse unchanged slot-node objects instead of replacing the complete
       // slot graph every time one skill/parameter changes. React Flow can then
       // rerender only the paths whose declaration/type actually changed.
-      setSlotNodes((currentSlotNodes) => {
+      const reconcileSlotNodes = (currentSlotNodes) => {
         const currentById = new Map(currentSlotNodes.map((node) => [node.id, node]));
         let changed = currentSlotNodes.length !== generatedSlotNodes.length;
 
@@ -403,7 +410,7 @@ export function useSlotGraph({
         });
 
         return changed ? next : currentSlotNodes;
-      });
+      };
 
       const newSlotEdges = [];
       targetNodes.forEach((node) => {
@@ -531,11 +538,12 @@ export function useSlotGraph({
         }
       });
 
+      metrics.connections = newSlotEdges.length;
       // Same principle for slot edges: preserve object identity for every
       // unaffected skill-slot connection and completely skip the state update
       // when the rebuilt graph is equivalent. This makes parameter-driven
       // slot exposure/removal much cheaper on larger workflows.
-      setSlotEdges((currentSlotEdges) => {
+      const reconcileSlotEdges = (currentSlotEdges) => {
         const currentById = new Map(currentSlotEdges.map((edge) => [edge.id, edge]));
         let changed = currentSlotEdges.length !== newSlotEdges.length;
 
@@ -581,9 +589,24 @@ export function useSlotGraph({
         });
 
         return changed ? next : currentSlotEdges;
+      };
+
+      // Publish the derived slot nodes and their edges as one document update.
+      // The old two-setter path exposed intermediate snapshots in which a
+      // removed slot still had an edge (or a new slot had no edge yet).
+      // Compare against the latest document so a concurrent editor gesture
+      // cannot be overwritten by the graph projection.
+      updateGraph(({ slotNodes: currentSlotNodes, slotEdges: currentSlotEdges }) => {
+        const nextSlotNodes = reconcileSlotNodes(currentSlotNodes);
+        const nextSlotEdges = reconcileSlotEdges(currentSlotEdges);
+        metrics.changedSlotNodes = nextSlotNodes === currentSlotNodes ? 0 : 1;
+        metrics.changedSlotEdges = nextSlotEdges === currentSlotEdges ? 0 : 1;
+        if (nextSlotNodes === currentSlotNodes && nextSlotEdges === currentSlotEdges) return null;
+        return { slotNodes: nextSlotNodes, slotEdges: nextSlotEdges };
       });
+      }, metrics);
     },
-    [nodes, manualSlots, slotNodes, slotEdges, setSlotNodes, setSlotEdges, getDocumentSnapshot],
+    [updateGraph, getDocumentSnapshot],
   );
 
   return { checkSlotConnection };

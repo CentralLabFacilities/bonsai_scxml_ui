@@ -497,12 +497,7 @@ function AppContent() {
   });
 
   const { checkSlotConnection } = useSlotGraph({
-    nodes,
-    manualSlots,
-    slotNodes,
-    slotEdges,
-    setSlotNodes,
-    setSlotEdges,
+    updateGraph,
     getDocumentSnapshot,
   });
 
