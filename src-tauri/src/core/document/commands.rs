@@ -108,6 +108,14 @@ pub(crate) fn apply_command(
             state_id,
             parameters,
         } => replace_state_parameters(workflow, index, state_id, parameters),
+        WorkflowCommandDto::ReplaceSlotDefinitions { slot_definitions } => {
+            replace_slot_definitions(workflow, slot_definitions)
+        }
+        WorkflowCommandDto::ReplaceChangedSlotBindings {
+            states,
+            slot_declarations,
+            slot_definitions,
+        } => replace_changed_slot_bindings(workflow, index, states, slot_declarations, slot_definitions),
         WorkflowCommandDto::ReplaceSlotsSnapshot {
             states,
             extra_slot_declarations,
@@ -228,6 +236,56 @@ fn replace_state_parameters(
     })
 }
 
+/// Update only the editor's slot layout metadata. Unlike a full slot
+/// snapshot, this neither revisits state bindings nor rebuilds declarations.
+/// Validate before writing so failed commands leave the document untouched.
+fn replace_slot_definitions(
+    workflow: &mut Workflow,
+    definitions: Vec<crate::core::model::SlotDefinitionDto>,
+) -> Result<WorkflowCommandChanges, String> {
+    let next = validated_slot_definitions(definitions, &HashSet::new())?;
+    // This command is deliberately *only* for positions and clone metadata.
+    // Changing identity/inheritance/type requires the full slot operation so
+    // every bound runtime <slot> / <inheritSlot> is normalized together.
+    if next.len() != workflow.slot_definitions.len() ||
+        next.iter().zip(&workflow.slot_definitions).any(|(candidate, current)| {
+            candidate.xpath != current.xpath ||
+                candidate.inherited != current.inherited ||
+                candidate.type_name != current.type_name
+        }) {
+        return Err("Slot identity or inheritance change requires a full slot snapshot".into());
+    }
+    let changed = workflow.slot_definitions != next;
+    if changed {
+        workflow.slot_definitions = next;
+    }
+    Ok(WorkflowCommandChanges {
+        slot_definitions_changed: changed,
+        ..WorkflowCommandChanges::default()
+    })
+}
+
+/// Shared validation for full and editor-metadata-only slot synchronization.
+fn validated_slot_definitions(
+    definitions: Vec<crate::core::model::SlotDefinitionDto>,
+    inherited_paths: &HashSet<String>,
+) -> Result<Vec<crate::core::model::SlotDefinition>, String> {
+    let mut seen = HashSet::new();
+    for definition in &definitions {
+        if definition.xpath.trim().is_empty() || !seen.insert(definition.xpath.as_str()) {
+            return Err(format!("Invalid or duplicate slot XPath '{}'", definition.xpath));
+        }
+    }
+    Ok(definitions.into_iter().map(|definition| {
+        crate::core::model::SlotDefinition {
+            inherited: definition.inherited || inherited_paths.contains(&definition.xpath),
+            xpath: definition.xpath,
+            type_name: definition.type_name,
+            positions: definition.positions.into_iter().map(EditorPosition::from_dto).collect(),
+        }
+    }).collect())
+}
+
 fn replace_slots_snapshot(
     workflow: &mut Workflow,
     index: &WorkflowIndex,
@@ -304,30 +362,23 @@ fn replace_slots_snapshot(
     let mut canonical_seen = HashSet::new();
     declarations.retain(|slot| canonical_seen.insert((slot.key.clone(), slot.state.clone(), slot.xpath.clone())));
 
-    let next_definitions = if let Some(definitions) = slot_definitions {
-        let mut seen = HashSet::new();
-        for definition in &definitions {
-            if definition.xpath.trim().is_empty() || !seen.insert(definition.xpath.as_str()) {
-                return Err(format!("Invalid or duplicate slot XPath '{}'", definition.xpath));
-            }
-        }
-        Some(definitions.into_iter()
-            .map(|definition| {
-                let inherited = definition.inherited || inherited_paths.contains(&definition.xpath);
-                crate::core::model::SlotDefinition {
-                    xpath: definition.xpath,
-                    inherited,
-                    type_name: definition.type_name,
-                    positions: definition.positions.into_iter()
-                        .map(EditorPosition::from_dto).collect(),
-                }
-            }).collect::<Vec<_>>())
-    } else {
-        None
-    };
+    let next_definitions = slot_definitions
+        .map(|definitions| validated_slot_definitions(definitions, &inherited_paths))
+        .transpose()?;
 
-    // A full snapshot is a convenient input format, not a reason to emit a
-    // full React Flow state patch. Only changed skills are projected back.
+    commit_slot_changes(workflow, next_state_slots, declarations, next_definitions)
+
+}
+
+// Apply all related edits only after validating the complete proposed change.
+// Shared by the original full snapshot and the smaller per-state binding delta.
+fn commit_slot_changes(
+    workflow: &mut Workflow,
+    next_state_slots: Vec<(usize, StateId, Vec<Slot>, Vec<Slot>)>,
+    declarations: Vec<SlotDeclaration>,
+    next_definitions: Option<Vec<crate::core::model::SlotDefinition>>,
+) -> Result<WorkflowCommandChanges, String> {
+    // Only skills with changed bindings are projected back into React.
     let mut changed_state_ids = Vec::new();
     for (position, state_id, input_slots, output_slots) in next_state_slots {
         let state = &mut workflow.states[position];
@@ -358,6 +409,63 @@ fn replace_slots_snapshot(
         slot_definitions_changed,
         ..WorkflowCommandChanges::default()
     })
+}
+
+// Only changed skill slots cross IPC; SCXML declarations remain a complete
+// normalized projection so manual/inherited bindings cannot be lost. An
+// unknown state or invalid definition must not mutate any part of the document.
+fn replace_changed_slot_bindings(
+    workflow: &mut Workflow,
+    index: &WorkflowIndex,
+    states: Vec<StateSlotsCommandDto>,
+    slot_declarations: Vec<EditorExportSlotDeclarationDto>,
+    slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
+) -> Result<WorkflowCommandChanges, String> {
+    let mut next_state_slots = Vec::with_capacity(states.len());
+    let mut seen_states = HashSet::new();
+    for state_slots in states {
+        let id = StateId::from(state_slots.state_id);
+        if !seen_states.insert(id.clone()) {
+            return Err(format!("Duplicate state '{id}' in slot binding delta"));
+        }
+        let position = index.state_position(&id)
+            .ok_or_else(|| format!("Unknown state '{id}'"))?;
+        next_state_slots.push((
+            position,
+            id,
+            state_slots.input_slots.iter().map(slot_from_editor).collect(),
+            state_slots.output_slots.iter().map(slot_from_editor).collect(),
+        ));
+    }
+
+    let mut declarations = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in slot_declarations {
+        let key = entry.key.trim().to_string();
+        let state = entry.state.trim().to_string();
+        let xpath = normalize_xpath(&entry.xpath);
+        if key.is_empty() || state.is_empty() || xpath.is_empty() {
+            return Err("Incomplete slot declaration in binding delta".to_string());
+        }
+        push_unique_slot_declaration(&mut declarations, &mut seen,
+            SlotDeclaration { key, state, xpath, inherited: entry.inherited });
+    }
+    let mut inherited_paths = declarations.iter().filter(|slot| slot.inherited)
+        .map(|slot| slot.xpath.clone()).collect::<HashSet<_>>();
+    if let Some(definitions) = slot_definitions.as_ref() {
+        inherited_paths.extend(definitions.iter().filter(|slot| slot.inherited)
+            .map(|slot| normalize_xpath(&slot.xpath)));
+    }
+    for declaration in &mut declarations {
+        declaration.inherited |= inherited_paths.contains(&declaration.xpath);
+    }
+    let mut canonical_seen = HashSet::new();
+    declarations.retain(|slot| canonical_seen.insert(
+        (slot.key.clone(), slot.state.clone(), slot.xpath.clone())));
+    let next_definitions = slot_definitions
+        .map(|definitions| validated_slot_definitions(definitions, &inherited_paths))
+        .transpose()?;
+    commit_slot_changes(workflow, next_state_slots, declarations, next_definitions)
 }
 
 fn slot_from_editor(slot: &EditorExportSlotDto) -> Slot {

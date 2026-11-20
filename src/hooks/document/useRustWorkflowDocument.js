@@ -10,6 +10,7 @@ import {
   buildRustEditorStructureSnapshot,
   buildRustParallelLaneMoveContext,
   buildRustSlotsSnapshot,
+  buildRustSlotDeclarationsSnapshot,
   buildRustStateEditorPositions,
   buildRustStateParameters,
 } from "../../utils/scxmlRustExport";
@@ -66,7 +67,11 @@ const getCanonicalPatchPolicy = (command) => {
         skipProjection: true,
       };
     case "replaceSlotsSnapshot":
+    case "replaceChangedSlotBindings":
       return { stateMode: "slots", applyTransitions: false };
+    case "replaceSlotDefinitions":
+      // Layout/visual metadata is already present in the optimistic graph.
+      return { stateMode: "none", applyTransitions: false, skipProjection: true };
     case "replaceDataModel":
       return { stateMode: "none", applyTransitions: false };
     case "replaceTargetedTransitions":
@@ -122,6 +127,9 @@ export function useRustWorkflowDocument({
   const editorStateSyncBatchRef = useRef({ generation: null, sequence: 0, tail: null });
   const readQuerySequenceRef = useRef(new Map());
   const editorStateRef = useRef(null);
+  // Last ACKNOWLEDGED slot snapshot. Never compare against an optimistic edit
+  // that may still be queued or rejected by Rust.
+  const lastCommittedSlotSnapshotRef = useRef(null);
 
   useLayoutEffect(() => {
     editorStateRef.current = { nodes, edges, globalDataModel, manualSlots, slotNodes };
@@ -259,6 +267,9 @@ export function useRustWorkflowDocument({
     if (generation !== documentGenerationRef.current) return null;
     revisionRef.current = snapshot?.revision ?? null;
     readyRef.current = true;
+    // A full replacement may be triggered by another semantic command; do not
+    // reuse a previous incremental-sync baseline across that boundary.
+    lastCommittedSlotSnapshotRef.current = null;
     // A document replacement changes the semantic validation source even
     // when the React graph happens to preserve object identities.
     setValidationRevision((current) => current + 1);
@@ -714,6 +725,70 @@ export function useRustWorkflowDocument({
     [applyCommandNow, enqueueLatest, syncEditorStateNow],
   );
 
+  // The full snapshot remains the fallback for binding changes because Rust
+  // must rebuild every declaration consistently (including inheritSlot).
+  // Pure layout updates need only editor slot definitions, not every skill.
+  const commitSlotSnapshot = useCallback(async (snapshot, debugContext = null) => {
+    const previous = lastCommittedSlotSnapshotRef.current;
+    const sameBindings = previous &&
+      JSON.stringify(previous.states) === JSON.stringify(snapshot.states) &&
+      JSON.stringify(previous.extraSlotDeclarations) === JSON.stringify(snapshot.extraSlotDeclarations);
+    const sameDefinitions = previous &&
+      JSON.stringify(previous.slotDefinitions) === JSON.stringify(snapshot.slotDefinitions);
+
+    if (sameBindings && sameDefinitions) {
+      slotDebug("slot-sync: unchanged, skipping IPC", { debugContext });
+      return null;
+    }
+
+    // Only compare position changes here. Inheritance or XPath changes can
+    // affect runtime declarations, so they continue through the full command.
+    const isLayoutOnly = sameBindings && !sameDefinitions &&
+      previous.slotDefinitions.length === snapshot.slotDefinitions.length &&
+      previous.slotDefinitions.every((definition, index) => {
+        const next = snapshot.slotDefinitions[index];
+        return definition.xpath === next.xpath &&
+          definition.inherited === next.inherited &&
+          definition.typeName === next.typeName;
+      });
+
+    // A state-binding delta is safe only when the semantic state set and
+    // state names are unchanged. Structural edits establish a new baseline via
+    // the full snapshot. Include the complete normalized declaration set:
+    // inherited mapping provenance cannot be reconstructed from Rust's Slot
+    // fields alone, even when just one skill's bindings changed.
+    const stableStates = previous && previous.states.length === snapshot.states.length &&
+      previous.states.every((state, index) =>
+        state.stateId === snapshot.states[index].stateId &&
+        state.stateName === snapshot.states[index].stateName);
+    const changedStates = stableStates
+      ? snapshot.states.filter((state, index) =>
+          JSON.stringify(state.inputSlots) !== JSON.stringify(previous.states[index].inputSlots) ||
+          JSON.stringify(state.outputSlots) !== JSON.stringify(previous.states[index].outputSlots))
+      : [];
+    const command = isLayoutOnly
+      ? { type: "replaceSlotDefinitions", slotDefinitions: snapshot.slotDefinitions }
+      : stableStates
+        ? {
+            type: "replaceChangedSlotBindings",
+            states: changedStates,
+            slotDeclarations: buildRustSlotDeclarationsSnapshot(snapshot),
+            slotDefinitions: snapshot.slotDefinitions,
+          }
+        : { type: "replaceSlotsSnapshot", ...snapshot };
+    const result = await applyCommandNow(command);
+    // applyCommandNow can recover a failed command through document replacement.
+    // In that case we must not trust this earlier snapshot as the new baseline.
+    lastCommittedSlotSnapshotRef.current = result?.patch ? snapshot : null;
+    slotDebug("slot-sync: committed", {
+      debugContext,
+      command: command.type,
+      patchedStates: result?.patch?.states?.length || 0,
+      revision: result?.revision,
+    });
+    return result;
+  }, [applyCommandNow]);
+
   const syncSlotsAfterCommit = useCallback(
     (editorStateOverride = null, debugContext = null) => {
       const generation = documentGenerationRef.current;
@@ -751,10 +826,7 @@ export function useRustWorkflowDocument({
           snapshot: summarizeRustSlotSnapshot(slotSnapshot),
         });
 
-        const result = await applyCommandNow({
-          type: "replaceSlotsSnapshot",
-          ...slotSnapshot,
-        });
+        const result = await commitSlotSnapshot(slotSnapshot, debugContext);
 
         slotDebug("slot-sync: Rust snapshot committed", {
           debugContext,
@@ -765,7 +837,7 @@ export function useRustWorkflowDocument({
         return result;
       }, generation);
     },
-    [applyCommandNow, enqueue],
+    [commitSlotSnapshot, enqueue],
   );
 
   const syncStateConfigurationAfterCommit = useCallback(
@@ -788,13 +860,10 @@ export function useRustWorkflowDocument({
           parameters: buildRustStateParameters(node.data?.params || []),
         });
         if (generation !== documentGenerationRef.current) return null;
-        return applyCommandNow({
-          type: "replaceSlotsSnapshot",
-          ...buildRustSlotsSnapshot(editorState),
-        });
+        return commitSlotSnapshot(buildRustSlotsSnapshot(editorState), { source: "state-configuration", stateId });
       }, generation);
     },
-    [applyCommandNow, enqueue, syncEditorStateNow],
+    [applyCommandNow, commitSlotSnapshot, enqueue, syncEditorStateNow],
   );
 
   const syncRemovedStates = useCallback(
@@ -836,10 +905,7 @@ export function useRustWorkflowDocument({
 
         if (refreshSlots) {
           const editorState = await getCommittedEditorState();
-          result = await applyCommandNow({
-            type: "replaceSlotsSnapshot",
-            ...buildRustSlotsSnapshot(editorState),
-          });
+          result = await commitSlotSnapshot(buildRustSlotsSnapshot(editorState), { source: "state-removal" }) || result;
         }
 
         const sourceIds = Array.from(
@@ -866,7 +932,7 @@ export function useRustWorkflowDocument({
         }
         return result;
       }),
-    [applyCommandNow, enqueue],
+    [applyCommandNow, commitSlotSnapshot, enqueue],
   );
 
   const applyWorkflowCommand = useCallback(

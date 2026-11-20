@@ -427,6 +427,14 @@ export function useEditorDetailsController({
       const targetNodeId = access.nodeId || access.skillNodeId || null;
       const targetSkillName = access.skillName || "";
 
+      // Peer Sub-SMs are sourced by an ancestor, not by the active tab.
+      // Navigate to that parent first, then reuse normal descendant navigation.
+      if (access.navigateFromTabId && access.navigateFromTabId !== activeTabId) {
+        switchTab(access.navigateFromTabId);
+        const identity = getActiveDocumentIdentity?.();
+        if (waitForCanvasPlacement && !(await waitForCanvasPlacement(identity))) return;
+      }
+
       if (access.sourceTabId) {
         if (access.sourceTabId !== activeTabId) {
           switchTab(access.sourceTabId);

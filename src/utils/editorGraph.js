@@ -412,10 +412,18 @@ export const normalizeSlotType = (type) =>
 export const collectInheritedSlotUsages = (parsedNodes, declaredSlots = []) => {
   const usages = [];
   const usageByKey = new Map();
+  // Only slots declared as <inheritSlot> by THIS sourced SCXML may be
+  // exposed to its parent. A grandchild can inherit a local slot from this
+  // document without making that slot an inherited requirement of the parent.
+  // The inspection's declarations define this boundary; projected descendants
+  // supply access/type information, not additional parent requirements.
+  const inheritedPaths = new Set(
+    (declaredSlots || []).map((slot) => normalizeSlotPath(slot?.xpath || slot?.path)).filter(Boolean),
+  );
 
   const addUsage = (slot, access, node, subMachinePath = []) => {
     const path = normalizeSlotPath(slot?.inherited?.xpath || slot?.path);
-    if (!path) return;
+    if (!path || !inheritedPaths.has(path)) return;
 
     const nestedPath = Array.isArray(slot?.subMachinePath) ? slot.subMachinePath.filter(Boolean) : [];
     const hierarchyPath = [...subMachinePath, ...nestedPath];

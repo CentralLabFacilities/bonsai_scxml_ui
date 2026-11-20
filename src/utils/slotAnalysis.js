@@ -161,3 +161,97 @@ export const buildActiveSlotAncestryRequest = ({ tabs = [], activeTabId = null }
     activeSnapshot: null,
   };
 };
+
+/**
+ * Find concrete users of an inherited slot in other sub-state machines sourced
+ * by the same parent (or by an ancestor that continues to inherit that path).
+ *
+ * These are peer consumers, not writers belonging to the parent itself.
+ * Read the already-hydrated source interface rather than loading sibling files
+ * or treating the submachine node as a skill with an output slot.
+ */
+export const collectPeerSubMachineSlotAccesses = ({
+  tabs = [], activeTabId = null, path = "", ancestorSlotAccesses = [],
+}) => {
+  const cleanPath = String(path || "").trim().replace(/^\/+/, "");
+  if (!cleanPath) return [];
+
+  const tabsById = new Map((tabs || []).map((tab) => [tab?.id, tab]));
+  const accesses = [];
+  const seenAccesses = new Set();
+  const visitedTabs = new Set();
+  let childTab = tabsById.get(activeTabId);
+
+  while (childTab?.parentTabId && !visitedTabs.has(childTab.id)) {
+    visitedTabs.add(childTab.id);
+    const parentTab = tabsById.get(childTab.parentTabId);
+    if (!parentTab) break;
+
+    // The child tab remembers the source used by its parent. Prefer the node
+    // matching both source and label when the same file is sourced twice.
+    const childSource = String(childTab.sourcePath || childTab.diskSource?.src || "");
+    const sourceNodes = (parentTab.nodes || []).filter(
+      (node) => node?.type === "submachine" && childSource && node.data?.src === childSource,
+    );
+    const currentChildNode = sourceNodes.find(
+      (node) => String(node.data?.label || node.data?.fullSkillName || "") === String(childTab.title || ""),
+    ) || (sourceNodes.length === 1 ? sourceNodes[0] : null);
+
+    for (const node of parentTab.nodes || []) {
+      if (node?.type !== "submachine" || node === currentChildNode || !node.data?.src) continue;
+
+      const childLabel = String(node.data.label || node.data.fullSkillName || node.data.src);
+      for (const slot of node.data?.inheritedSlots || []) {
+        if (String(slot?.path || "").trim().replace(/^\/+/, "") !== cleanPath) continue;
+
+        const subMachinePath = [
+          childLabel,
+          ...(Array.isArray(slot.subMachinePath) ? slot.subMachinePath.filter(Boolean) : []),
+        ];
+        const skillAccesses = Array.isArray(slot.skillAccesses) ? slot.skillAccesses : [];
+        const concrete = skillAccesses.filter((skill) => String(skill?.skillName || "").trim());
+
+        // A sourced machine may declare the inherited path without any
+        // available skill metadata. Report its requirement, not a fake skill.
+        const entries = concrete.length > 0 ? concrete : [null];
+        for (const skill of entries) {
+          const skillName = String(skill?.skillName || "").trim();
+          const access = String(skill?.access || slot?.access || "inherit");
+          const key = String(skill?.key || slot?.key || "");
+          const identity = [parentTab.id, node.id, subMachinePath.join("/"),
+            skill?.skillNodeId || skillName, access, key].join("|");
+          if (seenAccesses.has(identity)) continue;
+          seenAccesses.add(identity);
+
+          accesses.push({
+            nodeId: skill?.skillNodeId || null,
+            skillName,
+            key,
+            type: skill?.type || slot?.type || "Unknown",
+            description: skill?.description || slot?.description || "",
+            access,
+            slotPath: `/${cleanPath}`,
+            childNodeId: node.id,
+            childLabel,
+            subMachinePath,
+            displayHierarchyPath: [parentTab.title || parentTab.fileName || "Parent", ...subMachinePath],
+            navigateFromTabId: parentTab.id,
+            sourceKind: skillName ? "descendant-skill" : "peer-requirement",
+            hierarchyKind: "peer",
+          });
+        }
+      }
+    }
+
+    // Beyond the immediate parent the same runtime address is accessible
+    // only if every intermediate SCXML explicitly inherits it. The Rust
+    // ancestry result provides this boundary information.
+    const parentInherits = (ancestorSlotAccesses || []).some(
+      (entry) => entry?.parentTabId === parentTab.id && entry?.hierarchyKind === "inherit",
+    );
+    if (!parentInherits) break;
+    childTab = parentTab;
+  }
+
+  return accesses;
+};

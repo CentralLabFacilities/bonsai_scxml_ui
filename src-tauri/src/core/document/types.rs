@@ -249,6 +249,22 @@ pub(crate) enum WorkflowCommandDto {
         #[serde(default)]
         parameters: Vec<ParameterDto>,
     },
+    /// Slot editor metadata only: no state bindings or runtime declarations.
+    ReplaceSlotDefinitions {
+        #[serde(default, rename = "slotDefinitions")]
+        slot_definitions: Vec<crate::core::model::SlotDefinitionDto>,
+    },
+    /// Incremental skill bindings plus an authoritative declaration projection.
+    /// Declaring all bindings explicitly avoids losing inheritedState/XPath
+    /// provenance when unchanged skills are not included in `states`.
+    ReplaceChangedSlotBindings {
+        #[serde(default)]
+        states: Vec<StateSlotsCommandDto>,
+        #[serde(default, rename = "slotDeclarations")]
+        slot_declarations: Vec<EditorExportSlotDeclarationDto>,
+        #[serde(default, rename = "slotDefinitions")]
+        slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
+    },
     ReplaceSlotsSnapshot {
         #[serde(default)]
         states: Vec<StateSlotsCommandDto>,

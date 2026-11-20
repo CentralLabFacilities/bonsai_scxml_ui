@@ -280,6 +280,51 @@ export const buildRustSlotsSnapshot = ({ nodes = [], manualSlots = [], slotNodes
   };
 };
 
+// One canonical declaration per (key, state, XPath). The delta command sends
+// declarations explicitly because State.inputSlots/outputSlots do not retain
+// both inheritedState and inheritedXpath needed for exact SCXML reconstruction.
+// Keep the same declaration order as replaceSlotsSnapshot: states first, then
+// explicit/manual bindings. Per-document inherited mode wins for each XPath.
+export const buildRustSlotDeclarationsSnapshot = ({ states = [], extraSlotDeclarations = [], slotDefinitions = [] } = {}) => {
+  const normalizePath = (value) => {
+    const path = String(value || "").trim();
+    return path && !path.startsWith("/") ? `/${path}` : path;
+  };
+  const declarations = [];
+  const push = (keyValue, stateValue, pathValue, inherited) => {
+    const key = String(keyValue || "").trim();
+    const state = String(stateValue || "").trim();
+    const xpath = normalizePath(pathValue);
+    if (key && state && xpath) declarations.push({ key, state, xpath, inherited: Boolean(inherited) });
+  };
+  for (const state of states) {
+    for (const slot of [...(state.inputSlots || []), ...(state.outputSlots || [])]) {
+      // The full Rust snapshot ignores unbound/empty-path editor slots.
+      if (!String(slot.path || "").trim()) continue;
+      const inherited = Boolean(slot.inherited);
+      push(
+        slot.key,
+        inherited && String(slot.inheritedState || "").trim() ? slot.inheritedState : state.stateName,
+        inherited && String(slot.inheritedXpath || "").trim() ? slot.inheritedXpath : slot.path,
+        inherited,
+      );
+    }
+  }
+  for (const slot of extraSlotDeclarations) push(slot.key, slot.state, slot.xpath, slot.inherited);
+  const inheritedPaths = new Set([
+    ...declarations.filter((slot) => slot.inherited).map((slot) => slot.xpath),
+    ...slotDefinitions.filter((slot) => slot.inherited).map((slot) => normalizePath(slot.xpath)),
+  ]);
+  const seen = new Set();
+  return declarations.filter((declaration) => {
+    declaration.inherited ||= inheritedPaths.has(declaration.xpath);
+    const identity = JSON.stringify([declaration.key, declaration.state, declaration.xpath]);
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+};
+
 export const buildRustParallelLaneMoveContext = ({ nodes = [], laneId } = {}) => {
   const id = String(laneId || "").trim();
   if (!id) return null;

@@ -635,6 +635,7 @@ function AppContent() {
     flushPendingNodeChanges,
     syncStatePosition: rustWorkflowDocument.syncStatePosition,
     syncStateEditorPositions: rustWorkflowDocument.syncStateEditorPositions,
+    syncSlotsAfterCommit: rustWorkflowDocument.syncSlotsAfterCommit,
     // The handler is declared below because the visible graph projection
     // depends on the drag hook. It is only invoked after initialization,
     // when a user drops a node onto the trash.

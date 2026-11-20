@@ -199,9 +199,15 @@ pub(crate) fn resolve_slot_ancestry(request: &SlotAncestryRequestDto) -> SlotAnc
 
             let inherited_declarations = inherited_declarations_for_path(parent_tab, &path);
             let is_inherited = !inherited_declarations.is_empty();
-            let mut writer_keys = HashSet::new();
+            let mut seen_bindings = HashSet::new();
 
+            // List actual skill readers and writers. A sourced submachine is
+            // an inheritance boundary, not itself a skill writing the slot;
+            // its concrete consumers are displayed separately by the editor.
             for node in &parent_tab.nodes {
+                if node.node_type == "submachine" {
+                    continue;
+                }
                 let skill_name = if !node.full_skill_name.is_empty() {
                     node.full_skill_name.clone()
                 } else if !node.label.is_empty() {
@@ -210,49 +216,17 @@ pub(crate) fn resolve_slot_ancestry(request: &SlotAncestryRequestDto) -> SlotAnc
                     node.id.clone()
                 };
 
-                for (slot_index, slot) in node.output_slots.iter().enumerate() {
-                    if normalize_slot_path(&slot.path) != path {
-                        continue;
-                    }
-
-                    let key = format!("{}|{}|{}|skill", node.id, slot.key, slot_index);
-                    if !writer_keys.insert(key) {
-                        continue;
-                    }
-
-                    entries.push(AncestorSlotAccessDto {
-                        node_id: Some(node.id.clone()),
-                        skill_name: skill_name.clone(),
-                        key: if slot.key.is_empty() {
-                            format!("output {}", slot_index + 1)
-                        } else {
-                            slot.key.clone()
-                        },
-                        type_name: if slot.type_name.is_empty() {
-                            "Unknown".into()
-                        } else {
-                            slot.type_name.clone()
-                        },
-                        description: slot.description.clone(),
-                        access: "write".into(),
-                        slot_index: Some(slot_index),
-                        source_kind: "skill".into(),
-                        hierarchy_kind: "writer".into(),
-                        path: format!("/{path}"),
-                        parent_tab_id: parent_tab.id.clone(),
-                        parent_machine_name: parent_machine_name.clone(),
-                        ancestor_depth: *ancestor_depth,
-                    });
-                }
-
-                if node.node_type == "submachine" {
-                    for (slot_index, slot) in node.inherited_slots.iter().enumerate() {
-                        if slot.access != "write" || normalize_slot_path(&slot.path) != path {
+                for (access, slots) in [
+                    ("read", &node.input_slots),
+                    ("write", &node.output_slots),
+                ] {
+                    for (slot_index, slot) in slots.iter().enumerate() {
+                        if slot_path(&slot.path, &slot.inherited_path) != path {
                             continue;
                         }
 
-                        let key = format!("{}|{}|{}|submachine", node.id, slot.key, slot_index);
-                        if !writer_keys.insert(key) {
+                        let key = format!("{}|{}|{}|{}", node.id, slot.key, slot_index, access);
+                        if !seen_bindings.insert(key) {
                             continue;
                         }
 
@@ -260,7 +234,7 @@ pub(crate) fn resolve_slot_ancestry(request: &SlotAncestryRequestDto) -> SlotAnc
                             node_id: Some(node.id.clone()),
                             skill_name: skill_name.clone(),
                             key: if slot.key.is_empty() {
-                                format!("inheritSlot {}", slot_index + 1)
+                                format!("{} {}", if access == "read" { "input" } else { "output" }, slot_index + 1)
                             } else {
                                 slot.key.clone()
                             },
@@ -270,10 +244,10 @@ pub(crate) fn resolve_slot_ancestry(request: &SlotAncestryRequestDto) -> SlotAnc
                                 slot.type_name.clone()
                             },
                             description: slot.description.clone(),
-                            access: "write".into(),
+                            access: access.into(),
                             slot_index: Some(slot_index),
-                            source_kind: "submachine".into(),
-                            hierarchy_kind: "writer".into(),
+                            source_kind: "skill".into(),
+                            hierarchy_kind: if access == "write" { "writer" } else { "reader" }.into(),
                             path: format!("/{path}"),
                             parent_tab_id: parent_tab.id.clone(),
                             parent_machine_name: parent_machine_name.clone(),
@@ -352,6 +326,77 @@ mod tests {
     use crate::core::slots::types::{
         InheritedSlotUsageDto, SkillSlotDto, SlotNodeDto, SlotTabSnapshotDto,
     };
+
+    #[test]
+    fn reports_parent_skill_reads_and_writes_but_not_sourced_submachine_as_a_skill() {
+        let request = SlotAncestryRequestDto {
+            active_tab_id: Some("child".into()),
+            tabs: vec![
+                SlotTabDto {
+                    id: "parent".into(),
+                    nodes: vec![
+                        SlotNodeDto {
+                            id: "reader".into(),
+                            node_type: "custom".into(),
+                            full_skill_name: "Reader".into(),
+                            input_slots: vec![SkillSlotDto {
+                                key: "Input".into(),
+                                path: "/target/example".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        SlotNodeDto {
+                            id: "writer".into(),
+                            node_type: "custom".into(),
+                            full_skill_name: "Writer".into(),
+                            output_slots: vec![SkillSlotDto {
+                                key: "Output".into(),
+                                path: "/target/example".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        SlotNodeDto {
+                            id: "child-node".into(),
+                            node_type: "submachine".into(),
+                            full_skill_name: "Child".into(),
+                            inherited_slots: vec![InheritedSlotUsageDto {
+                                key: "Output".into(),
+                                path: "/target/example".into(),
+                                access: "write".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                SlotTabDto {
+                    id: "child".into(),
+                    parent_tab_id: Some("parent".into()),
+                    nodes: vec![SlotNodeDto {
+                        id: "child-reader".into(),
+                        input_slots: vec![SkillSlotDto {
+                            is_inherited: true,
+                            inherited_path: "/target/example".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let result = resolve_slot_ancestry(&request);
+        let entries = result.by_path.get("target/example").unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries.iter().any(|e| e.skill_name == "Reader" && e.access == "read"));
+        assert!(entries.iter().any(|e| e.skill_name == "Writer" && e.access == "write"));
+        assert!(!entries.iter().any(|e| e.skill_name == "Child"));
+    }
 
     #[test]
     fn stops_at_first_parent_that_does_not_inherit_path() {

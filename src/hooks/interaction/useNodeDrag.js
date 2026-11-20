@@ -81,6 +81,7 @@ export function useNodeDrag({
   flushPendingNodeChanges,
   syncStatePosition,
   syncStateEditorPositions,
+  syncSlotsAfterCommit,
   requestDeleteNodes,
   onParallelSkillConflict,
 }) {
@@ -423,7 +424,10 @@ export function useNodeDrag({
         y: event.clientY,
       });
 
-      updateGraph(({ nodes: currentNodes, edges: currentEdges }) => {
+      // Slot nodes are editor-only visual objects, not Rust workflow states.
+      // The old path called syncStatePosition for slots, which cannot find
+      // them and falls back to a costly full-workflow replacement.
+      if (node.type !== "slot") updateGraph(({ nodes: currentNodes, edges: currentEdges }) => {
         const graphIndex = createEditorNodeIndex(currentNodes);
         const draggedNode = graphIndex.byId.get(node.id);
 
@@ -763,21 +767,37 @@ export function useNodeDrag({
           const resolvedVisibleNodes = resolveCollisionScope(currentVisibleNodes, node.id, NODE_COLLISION_OPTIONS);
           const positionsById = new Map(resolvedVisibleNodes.map((candidate) => [candidate.id, candidate.position]));
 
-          updateGraph(({ nodes: currentNodes, slotNodes: currentSlotNodes }) => ({
-            nodes: currentNodes.map((candidate) => {
-              if (candidate.parentId) return candidate;
-              const position = positionsById.get(candidate.id);
-              return position ? { ...candidate, position } : candidate;
-            }),
-            slotNodes: currentSlotNodes.map((candidate) => {
-              const position = positionsById.get(candidate.id);
-              return position ? { ...candidate, position } : candidate;
-            }),
-          }));
+          updateGraph(({ nodes: currentNodes, slotNodes: currentSlotNodes }) => {
+            const relocateChanged = (items, ignoreNested) => {
+              let changed = false;
+              const updated = items.map((candidate) => {
+                if (ignoreNested && candidate.parentId) return candidate;
+                const position = positionsById.get(candidate.id);
+                if (!position || (candidate.position?.x === position.x && candidate.position?.y === position.y)) {
+                  return candidate;
+                }
+                changed = true;
+                return { ...candidate, position };
+              });
+              return changed ? updated : items;
+            };
+            const nextNodes = relocateChanged(currentNodes, true);
+            const nextSlotNodes = relocateChanged(currentSlotNodes, false);
+            if (nextNodes === currentNodes && nextSlotNodes === currentSlotNodes) return null;
+            return { nodes: nextNodes, slotNodes: nextSlotNodes };
+          });
+          // Run after the final collision pass has updated slot positions.
+          // The slot bridge waits for the React commit before projecting
+          // metadata into Rust; no full workflow replacement is necessary.
+          if (node.type === "slot") void syncSlotsAfterCommit?.();
         });
       }
 
-      void syncStatePosition?.(node.id, dragOriginParentId);
+      if (node.type === "slot") {
+        if (activeMode !== "slots" && activeMode !== "overview") void syncSlotsAfterCommit?.();
+      } else {
+        void syncStatePosition?.(node.id, dragOriginParentId);
+      }
 
       setDraggingNodeId(null);
       setIsDraggingNode(false);
@@ -794,6 +814,7 @@ export function useNodeDrag({
       updateGraph,
       syncStatePosition,
       syncStateEditorPositions,
+      syncSlotsAfterCommit,
       requestDeleteNodes,
       onParallelSkillConflict,
       setSelectedNodeId,

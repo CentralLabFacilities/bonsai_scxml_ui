@@ -303,15 +303,18 @@ function SlotDetailsPanel({
   const skillAccesses = slotDetails?.skillAccesses || [];
   const ancestorSlotAccesses = slotDetails?.ancestorSlotAccesses || [];
   const descendantSkillAccesses = slotDetails?.descendantSkillAccesses || [];
+  const peerSubMachineAccesses = slotDetails?.peerSubMachineAccesses || [];
   const childSlotAccesses = slotDetails?.childSlotAccesses || [];
-  const parentSourceHierarchyEntries = ancestorSlotAccesses;
-  const nestedSourceHierarchyEntries = [...descendantSkillAccesses, ...childSlotAccesses];
+  const parentSourceHierarchyEntries = ancestorSlotAccesses.filter((entry) => entry.sourceKind !== "submachine");
+  const nestedSourceHierarchyEntries = [...descendantSkillAccesses, ...childSlotAccesses, ...peerSubMachineAccesses];
   const sourceHierarchyEntries = [...parentSourceHierarchyEntries, ...nestedSourceHierarchyEntries];
   const nestedSourceHierarchyGroups = (() => {
     const groups = new Map();
 
     nestedSourceHierarchyEntries.forEach((access) => {
-      const hierarchy = Array.isArray(access?.subMachinePath) ? access.subMachinePath.filter(Boolean) : [];
+      const hierarchy = Array.isArray(access?.displayHierarchyPath)
+        ? access.displayHierarchyPath.filter(Boolean)
+        : Array.isArray(access?.subMachinePath) ? access.subMachinePath.filter(Boolean) : [];
       const fallbackLabel = access?.childLabel || "Sub-state machine";
       const hierarchyLabel = hierarchy.length > 0 ? hierarchy.join(" › ") : fallbackLabel;
 
@@ -471,11 +474,12 @@ function SlotDetailsPanel({
                     <div className="slot-list slot-access-list slot-hierarchy-group-list">
                       {parentSourceHierarchyEntries.map((access, index) => {
                         const isInheritanceHop = access.hierarchyKind === "inherit" || access.access === "inherit";
+                        const isRead = access.access === "read";
 
                         return (
                           <div
                             className={`slot-text-field compact-slot-card ${
-                              isInheritanceHop ? "compact-slot-read" : "compact-slot-write"
+                              isInheritanceHop || isRead ? "compact-slot-read" : "compact-slot-write"
                             } slot-access-skill-card`}
                             key={`ancestor-${access.parentTabId}-${access.nodeId || "slot"}-${access.key}-${index}`}
                             role="button"
@@ -494,10 +498,10 @@ function SlotDetailsPanel({
                               <div className="compact-slot-badges">
                                 <span
                                   className={`slot-access-badge ${
-                                    isInheritanceHop ? "slot-access-read" : "slot-access-write"
+                                    isInheritanceHop || isRead ? "slot-access-read" : "slot-access-write"
                                   }`}
                                 >
-                                  {isInheritanceHop ? "inheritSlot" : "Write"}
+                                  {isInheritanceHop ? "inheritSlot" : isRead ? "Read" : "Write"}
                                 </span>
                                 <FiExternalLink aria-hidden="true" />
                               </div>
@@ -521,9 +525,9 @@ function SlotDetailsPanel({
                   <div className="slot-hierarchy-group">
                     <div className="slot-hierarchy-group-heading">
                       <div>
-                        <div className="slot-hierarchy-group-title">Nested sub-state machines</div>
+                        <div className="slot-hierarchy-group-title">Sub-state machines</div>
                         <div className="slot-hierarchy-group-subtitle">
-                          Skills below the current state machine that consume this slot
+                          Skills and inherited-slot requirements in nested or sibling sub-state machines
                         </div>
                       </div>
                       <span className="slot-hierarchy-group-count">{nestedSourceHierarchyEntries.length}</span>

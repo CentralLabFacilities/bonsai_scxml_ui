@@ -11,7 +11,7 @@ import {
 import { validateParameterValue } from "../../utils/valueValidation.js";
 import { measureEditorAsync, measureEditorTask } from "../../utils/editorPerf";
 import { slotDebug, summarizeProblems } from "../../utils/slotDebug";
-import { buildActiveSlotAncestryRequest, slotAncestryResponseToMap } from "../../utils/slotAnalysis";
+import { buildActiveSlotAncestryRequest, collectPeerSubMachineSlotAccesses, slotAncestryResponseToMap } from "../../utils/slotAnalysis";
 import { buildTransitionAnalysisRequest } from "../../utils/transitionAnalysisRequest";
 import {
   analyzeEditorTransitions,
@@ -458,15 +458,24 @@ export function useEditorAnalysis({
         : nodeType || (dataTypes.size > 1 ? [...dataTypes].join(" / ") : "Unknown");
 
     const ancestorSlotAccesses = ancestorSlotSourcesByPath.get(cleanPath) || [];
+    const currentSlotIsInherited = selectedRawNode.data?.currentMachineInherited !== undefined
+      ? Boolean(selectedRawNode.data.currentMachineInherited)
+      : Boolean(selectedRawNode.data?.inherited || selectedRawNode.data?.slotKind === "inheritSlot");
+    // A local slot is a different runtime address from the same XPath in a
+    // parent. Peer consumers belong here only if this slot inherits that path.
+    const peerSubMachineAccesses = currentSlotIsInherited
+      ? collectPeerSubMachineSlotAccesses({ tabs, activeTabId, path: cleanPath, ancestorSlotAccesses })
+      : [];
 
     return {
       path: cleanPath ? `/${cleanPath}` : "",
       dataType,
       accessTypes: ["read", "write"].filter((access) => accessTypes.has(access)),
-      isInherited: Boolean(selectedRawNode.data?.currentMachineInherited),
+      isInherited: currentSlotIsInherited,
       skillAccesses,
       ancestorSlotAccesses,
       descendantSkillAccesses,
+      peerSubMachineAccesses,
       childSlotAccesses: unresolvedChildAccesses,
     };
   }, [selectedRawNode, semanticNodes, ancestorSlotSourcesByPath, tabs, activeTabId]);
