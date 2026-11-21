@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn merges_logical_sources_when_equivalent_boundary_edges_collapse() {
+    fn equivalent_boundary_edges_remain_separate_editable_transitions() {
         let mut talk_a = node("talk-a", "custom", Some("compound"));
         talk_a.full_skill_name = "Talk".into();
         let mut talk_b = node("talk-b", "custom", Some("compound"));
@@ -468,17 +468,13 @@ mod tests {
         };
 
         let workflow = build_workflow_from_editor(&request).unwrap();
-        assert_eq!(workflow.transitions.len(), 1);
+        assert_eq!(workflow.transitions.len(), 2);
         assert_eq!(workflow.transitions[0].event, "Talk.success");
-        assert_eq!(workflow.transitions[0].logical_sources.len(), 2);
-        assert!(workflow.transitions[0]
-            .logical_sources
-            .iter()
-            .any(|source| source.state_id == "talk-a"));
-        assert!(workflow.transitions[0]
-            .logical_sources
-            .iter()
-            .any(|source| source.state_id == "talk-b"));
+        assert_eq!(workflow.transitions[1].event, "Talk.success");
+        assert_eq!(workflow.transitions[0].logical_sources[0].state_id, "talk-a");
+        assert_eq!(workflow.transitions[1].logical_sources[0].state_id, "talk-b");
+        assert_eq!(workflow.transitions[0].id, "edge-a");
+        assert_eq!(workflow.transitions[1].id, "edge-b");
     }
 
     #[test]

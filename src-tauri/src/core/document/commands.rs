@@ -18,7 +18,7 @@ use super::reparent::{
 };
 use super::types::{
     ParallelLaneEditorPatchDto, StateSlotsCommandDto, TargetedTransitionCommandDto,
-    WorkflowCommandDto,
+    TransitionMemberDto, WorkflowCommandDto,
 };
 use super::wrap::wrap_editor_states;
 
@@ -30,6 +30,7 @@ pub(crate) struct WorkflowCommandChanges {
     pub slot_declarations_changed: bool,
     pub slot_definitions_changed: bool,
     pub index_changed: bool,
+    pub transition_order_changed: bool,
     /// The frontend already applied this state-only mutation optimistically.
     /// Keep the changed ids for backend bookkeeping, but do not serialize the
     /// same state back across IPC just to project it into React a second time.
@@ -121,6 +122,16 @@ pub(crate) fn apply_command(
             extra_slot_declarations,
             slot_definitions,
         } => replace_slots_snapshot(workflow, index, states, extra_slot_declarations, slot_definitions),
+        WorkflowCommandDto::RedirectTransitionMembers { members, target_state_id } => {
+            edit_transition_members(workflow, index, members, Some(target_state_id))
+        }
+        WorkflowCommandDto::RemoveTransitionMembers { members } => {
+            edit_transition_members(workflow, index, members, None)
+        }
+        WorkflowCommandDto::ReorderTransitions {
+            source_state_id,
+            transition_ids,
+        } => reorder_source_transitions(workflow, index, source_state_id, transition_ids),
         WorkflowCommandDto::ReplaceTargetedTransitions {
             source_state_id,
             transitions,
@@ -800,6 +811,7 @@ fn merge_command_changes(target: &mut WorkflowCommandChanges, source: WorkflowCo
     target.slot_declarations_changed |= source.slot_declarations_changed;
     target.slot_definitions_changed |= source.slot_definitions_changed;
     target.index_changed |= source.index_changed;
+    target.transition_order_changed |= source.transition_order_changed;
 }
 
 fn insert_editor_states(
@@ -1269,6 +1281,227 @@ fn set_state_source(
     })
 }
 
+/// Apply one grouped logical operation to selected *individual* sources.
+/// The group itself is never a semantic transition. Legacy multi-source
+/// records are split only if the selected sources are a strict subset; the
+/// untouched sources preserve their original transition id and position.
+fn edit_transition_members(
+    workflow: &mut Workflow,
+    index: &WorkflowIndex,
+    members: Vec<TransitionMemberDto>,
+    target_state_id: Option<String>,
+) -> Result<WorkflowCommandChanges, String> {
+    if members.is_empty() {
+        return Err("Select at least one transition".into());
+    }
+    let new_target = target_state_id
+        .map(|raw| {
+            let target = StateId::from(raw.as_str());
+            let name = index.state(workflow, &target)
+                .ok_or_else(|| format!("Unknown transition target '{target}'"))?
+                .scxml_id.clone();
+            Ok::<_, String>((target, name))
+        })
+        .transpose()?;
+
+    let mut selected = HashMap::<TransitionId, HashSet<(StateId, String)>>::new();
+    for member in members {
+        let transition_id = TransitionId::from(member.transition_id.trim());
+        let source_id = StateId::from(member.source_state_id.trim());
+        let transition = index.transition(workflow, &transition_id)
+            .ok_or_else(|| format!("Unknown transition '{transition_id}'"))?;
+        if transition.target_state_id.is_none() {
+            return Err(format!("Targetless event transition '{transition_id}' cannot be redirected or deleted here"));
+        }
+        let handle = if transition.logical_sources.is_empty() {
+            if transition.source_state_id != source_id {
+                return Err(format!(
+                    "Transition '{transition_id}' has no logical source '{source_id}'"
+                ));
+            }
+            String::new()
+        } else {
+            let matches = transition.logical_sources.iter()
+                .filter(|source| source.state_id == source_id &&
+                    member.source_handle.as_deref().map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map_or(true, |requested| source.handle == requested))
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
+                return Err(format!(
+                    "Transition '{transition_id}' has no logical source '{source_id}' with the requested handle"
+                ));
+            }
+            if matches.len() != 1 {
+                return Err(format!(
+                    "Transition '{transition_id}' needs a sourceHandle to select one of several handles on '{source_id}'"
+                ));
+            }
+            matches[0].handle.clone()
+        };
+        if !selected.entry(transition_id).or_default().insert((source_id, handle)) {
+            return Err("Duplicate transition selection".into());
+        }
+    }
+
+    let mut candidate = workflow.clone();
+    let mut used_ids = candidate.transitions.iter()
+        .map(|transition| transition.id.as_str().to_string())
+        .collect::<HashSet<_>>();
+    let mut changed_ids = Vec::new();
+    let mut next = Vec::with_capacity(candidate.transitions.len());
+    for transition in candidate.transitions.drain(..) {
+        let Some(selected_sources) = selected.get(&transition.id) else {
+            next.push(transition);
+            continue;
+        };
+        changed_ids.push(transition.id.as_str().to_string());
+        let remaining = transition.logical_sources.iter()
+            .filter(|source| !selected_sources.contains(&(source.state_id.clone(), source.handle.clone())))
+            .cloned().collect::<Vec<_>>();
+        let selected_members = transition.logical_sources.iter()
+            .filter(|source| selected_sources.contains(&(source.state_id.clone(), source.handle.clone())))
+            .cloned().collect::<Vec<_>>();
+        if !remaining.is_empty() {
+            // Keep the original transition and id for the unaffected routes.
+            let mut retained = transition.clone();
+            retained.logical_sources = remaining;
+            next.push(retained);
+            if let Some((target, name)) = new_target.as_ref() {
+                let mut redirected = transition.clone();
+                redirected.logical_sources = selected_members;
+                redirected.target_state_id = Some(target.clone());
+                redirected.target_scxml_id = name.clone();
+                redirected.target_instance_id = None;
+                let base = format!("{}__redirect", transition.id);
+                let mut id = base.clone();
+                let mut counter = 2;
+                while !used_ids.insert(id.clone()) {
+                    id = format!("{base}_{counter}");
+                    counter += 1;
+                }
+                redirected.id = TransitionId::from(id.as_str());
+                changed_ids.push(id);
+                next.push(redirected);
+            }
+        } else if let Some((target, name)) = new_target.as_ref() {
+            let mut redirected = transition;
+            redirected.target_state_id = Some(target.clone());
+            redirected.target_scxml_id = name.clone();
+            redirected.target_instance_id = None;
+            next.push(redirected);
+        }
+        // No target means deletion, and no unselected logical sources remain.
+    }
+    candidate.transitions = next;
+    changed_ids.extend(recalculate_transition_owners(&mut candidate)?);
+
+    // If two source instances emit the same unguarded SCXML event from the
+    // same owner, they cannot be dispatched to different targets merely by
+    // adding visual exit points. Reject rather than silently change behavior.
+    // Guarded conditional alternatives are not covered by this check.
+    if new_target.is_some() {
+        let changed_set = changed_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        for (index, left) in candidate.transitions.iter().enumerate() {
+            for right in candidate.transitions.iter().skip(index + 1) {
+                if (changed_set.contains(left.id.as_str()) || changed_set.contains(right.id.as_str()))
+                    && left.source_state_id == right.source_state_id
+                    && left.event == right.event
+                    && left.condition == right.condition
+                    && left.target_state_id != right.target_state_id
+                {
+                    return Err(format!(
+                        "Cannot independently redirect sources sharing SCXML event '{}' on '{}'; source-specific event dispatch is required",
+                        left.event, left.source_state_id
+                    ));
+                }
+            }
+        }
+    }
+    *workflow = candidate;
+    Ok(WorkflowCommandChanges {
+        changed_transition_ids: changed_ids,
+        index_changed: true,
+        ..WorkflowCommandChanges::default()
+    })
+}
+
+/// Reorder only one logical source's transitions, without changing relative
+/// order of any other source. The authoritative SCXML owner may be a container;
+/// the document vector's order is what the serializer uses within each owner.
+fn reorder_source_transitions(
+    workflow: &mut Workflow,
+    index: &WorkflowIndex,
+    source_state_id: String,
+    transition_ids: Vec<String>,
+) -> Result<WorkflowCommandChanges, String> {
+    let source = StateId::from(source_state_id.as_str());
+    index
+        .state(workflow, &source)
+        .ok_or_else(|| format!("Unknown transition source '{source}'"))?;
+
+    let positions = workflow
+        .transitions
+        .iter()
+        .enumerate()
+        .filter_map(|(position, transition)| {
+            let from_source = if transition.logical_sources.is_empty() {
+                transition.source_state_id == source
+            } else {
+                transition.logical_sources.iter().any(|item| item.state_id == source)
+            };
+            from_source.then_some(position)
+        })
+        .collect::<Vec<_>>();
+
+    let current_ids = positions
+        .iter()
+        .map(|position| workflow.transitions[*position].id.as_str().to_string())
+        .collect::<Vec<_>>();
+    let requested = transition_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .collect::<Vec<_>>();
+    let requested_set = requested.iter().cloned().collect::<HashSet<_>>();
+    let current_set = current_ids.iter().cloned().collect::<HashSet<_>>();
+    if requested.len() != current_ids.len()
+        || requested_set.len() != requested.len()
+        || requested_set != current_set
+    {
+        return Err(format!(
+            "Transition reordering for '{source}' must include each of its transitions exactly once"
+        ));
+    }
+    // A legacy combined exit belongs to several logical sources. Reordering
+    // it in only one source could silently change another source's priority.
+    // Such transitions must first be split explicitly by the edit operation.
+    if positions.iter().any(|position| workflow.transitions[*position].logical_sources.len() > 1) {
+        return Err(format!(
+            "Shared transition for '{source}' must be split before reordering"
+        ));
+    }
+    if current_ids == requested {
+        return Ok(WorkflowCommandChanges::default());
+    }
+
+    let transitions_by_id = positions
+        .iter()
+        .map(|position| {
+            let transition = &workflow.transitions[*position];
+            (transition.id.as_str().to_string(), transition.clone())
+        })
+        .collect::<HashMap<_, _>>();
+    for (position, id) in positions.into_iter().zip(requested.iter()) {
+        workflow.transitions[position] = transitions_by_id[id].clone();
+    }
+    Ok(WorkflowCommandChanges {
+        changed_transition_ids: requested,
+        transition_order_changed: true,
+        index_changed: true,
+        ..WorkflowCommandChanges::default()
+    })
+}
+
 fn replace_targeted_transitions(
     workflow: &mut Workflow,
     index: &WorkflowIndex,
@@ -1283,6 +1516,9 @@ fn replace_targeted_transitions(
     // Work transactionally because recalculating logical transition ownership
     // can discover invalid parent/provenance combinations. The frontend sends a
     // logical source; Rust owns where that transition is serialized in SCXML.
+    let original_positions = workflow.transitions.iter().enumerate()
+        .map(|(position, transition)| (transition.id.clone(), position))
+        .collect::<HashMap<_, _>>();
     let mut candidate = workflow.clone();
     let mut changed_transition_ids = Vec::new();
     let mut retained = Vec::with_capacity(candidate.transitions.len());
@@ -1393,6 +1629,13 @@ fn replace_targeted_transitions(
         });
         changed_transition_ids.push(transition_id.as_str().to_string());
     }
+
+    // Editing an existing transition retains its previous SCXML priority.
+    // Genuinely new transitions (without a previous id) are appended; an edit
+    // must not move a high-priority guarded transition behind its fallback.
+    candidate.transitions.sort_by_key(|transition| {
+        original_positions.get(&transition.id).copied().unwrap_or(usize::MAX)
+    });
 
     changed_transition_ids.extend(recalculate_transition_owners(&mut candidate)?);
     changed_transition_ids.sort();

@@ -206,6 +206,11 @@ fn command_result(
         removed_state_ids,
         transitions: changed_transitions,
         removed_transition_ids,
+        transition_order: changes.transition_order_changed.then(|| {
+            stored.workflow.transitions.iter()
+                .map(|transition| transition.id.as_str().to_string())
+                .collect::<Vec<_>>()
+        }),
         data_model,
         slot_declarations,
         slot_definitions,
@@ -1994,4 +1999,327 @@ mod tests {
             .unwrap();
         assert_eq!(lane.initial_child_id.as_deref(), Some("a"));
     }
+
+    #[test]
+    fn selective_redirect_splits_legacy_shared_exit_without_modifying_other_sources() {
+        use crate::core::document::types::TransitionMemberDto;
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        workflow.states.push(State {
+            id: StateId::from("c"), scxml_id: "C".into(),
+            ..sample_state_defaults()
+        });
+        let mut shared = test_transition("shared", "a", "c", "success");
+        shared.logical_sources.push(TransitionSource {
+            state_id: StateId::from("b"), handle: "success".into(),
+        });
+        workflow.transitions.push(shared);
+        store.replace(workflow).unwrap();
+
+        let result = store.apply(Some(1), WorkflowCommandDto::RedirectTransitionMembers {
+            members: vec![TransitionMemberDto {
+                transition_id: "shared".into(), source_state_id: "b".into(), source_handle: None,
+            }],
+            target_state_id: "a".into(),
+        }).unwrap();
+        assert!(result.patch.transitions.iter().any(|t| t.id == "shared"));
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.workflow.transitions.len(), 2);
+        assert_eq!(snapshot.workflow.transitions[0].id, "shared");
+        assert_eq!(snapshot.workflow.transitions[0].target_state_id.as_deref(), Some("c"));
+        assert_eq!(snapshot.workflow.transitions[0].logical_sources[0].state_id, "a");
+        assert_eq!(snapshot.workflow.transitions[1].target_state_id.as_deref(), Some("a"));
+        assert_eq!(snapshot.workflow.transitions[1].logical_sources[0].state_id, "b");
+    }
+
+    #[test]
+    fn selected_member_deletion_preserves_other_routes_and_rejects_invalid_members() {
+        use crate::core::document::types::TransitionMemberDto;
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        let mut shared = test_transition("shared", "a", "b", "success");
+        shared.logical_sources.push(TransitionSource {
+            state_id: StateId::from("b"), handle: "success".into(),
+        });
+        workflow.transitions.push(shared);
+        store.replace(workflow).unwrap();
+        let bad = store.apply(Some(1), WorkflowCommandDto::RemoveTransitionMembers {
+            members: vec![TransitionMemberDto {
+                transition_id: "shared".into(), source_state_id: "missing".into(), source_handle: None,
+            }],
+        });
+        assert!(bad.unwrap_err().contains("no logical source"));
+        assert_eq!(store.snapshot().unwrap().unwrap().revision, 1);
+
+        store.apply(Some(1), WorkflowCommandDto::RemoveTransitionMembers {
+            members: vec![TransitionMemberDto {
+                transition_id: "shared".into(), source_state_id: "a".into(), source_handle: None,
+            }],
+        }).unwrap();
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.workflow.transitions.len(), 1);
+        assert_eq!(snapshot.workflow.transitions[0].logical_sources.len(), 1);
+        assert_eq!(snapshot.workflow.transitions[0].logical_sources[0].state_id, "b");
+    }
+
+    #[test]
+    fn selective_redirect_rejects_ambiguous_same_event_sources_without_mutating_document() {
+        use crate::core::document::types::TransitionMemberDto;
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        workflow.states.push(State {
+            id: StateId::from("comp"), scxml_id: "Comp".into(),
+            kind: StateKind::Compound, ..sample_state_defaults()
+        });
+        workflow.states[0].parent_id = Some(StateId::from("comp"));
+        workflow.states[1].parent_id = Some(StateId::from("comp"));
+        workflow.states[0].scxml_id = "Talk".into();
+        workflow.states[1].scxml_id = "Talk".into();
+        workflow.states.push(State {
+            id: StateId::from("target"), scxml_id: "Target".into(),
+            ..sample_state_defaults()
+        });
+        let mut shared = test_transition("shared", "a", "target", "success");
+        shared.source_state_id = StateId::from("comp");
+        shared.event = "Talk.success".into();
+        shared.logical_sources.push(TransitionSource {
+            state_id: StateId::from("b"), handle: "success".into(),
+        });
+        workflow.transitions.push(shared);
+        store.replace(workflow).unwrap();
+        let err = store.apply(Some(1), WorkflowCommandDto::RedirectTransitionMembers {
+            members: vec![TransitionMemberDto {
+                transition_id: "shared".into(), source_state_id: "a".into(), source_handle: None,
+            }],
+            target_state_id: "b".into(),
+        }).unwrap_err();
+        assert!(err.contains("source-specific event dispatch"));
+        assert_eq!(store.snapshot().unwrap().unwrap().revision, 1);
+        assert_eq!(store.snapshot().unwrap().unwrap().workflow.transitions.len(), 1);
+    }
+
+    #[test]
+    fn member_selection_disambiguates_multiple_handles_on_one_legacy_record() {
+        use crate::core::document::types::TransitionMemberDto;
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        let mut shared = test_transition("shared", "a", "b", "success");
+        shared.logical_sources.push(TransitionSource {
+            state_id: StateId::from("a"), handle: "error".into(),
+        });
+        workflow.transitions.push(shared);
+        store.replace(workflow).unwrap();
+        let missing_handle = store.apply(Some(1), WorkflowCommandDto::RemoveTransitionMembers {
+            members: vec![TransitionMemberDto {
+                transition_id: "shared".into(), source_state_id: "a".into(), source_handle: None,
+            }],
+        });
+        assert!(missing_handle.unwrap_err().contains("needs a sourceHandle"));
+        store.apply(Some(1), WorkflowCommandDto::RemoveTransitionMembers {
+            members: vec![TransitionMemberDto {
+                transition_id: "shared".into(), source_state_id: "a".into(),
+                source_handle: Some("error".into()),
+            }],
+        }).unwrap();
+        let result = store.snapshot().unwrap().unwrap();
+        assert_eq!(result.workflow.transitions.len(), 1);
+        assert_eq!(result.workflow.transitions[0].logical_sources[0].handle, "success");
+    }
+
+    #[test]
+    fn new_transition_commands_accept_camel_case_client_payloads() {
+        let redirect: WorkflowCommandDto = serde_json::from_value(serde_json::json!({
+            "type": "redirectTransitionMembers",
+            "targetStateId": "outside",
+            "members": [{"transitionId": "edge-1", "sourceStateId": "skill-a",
+                "sourceHandle": "success"}]
+        })).unwrap();
+        assert!(matches!(redirect, WorkflowCommandDto::RedirectTransitionMembers { .. }));
+        let reorder: WorkflowCommandDto = serde_json::from_value(serde_json::json!({
+            "type": "reorderTransitions", "sourceStateId": "skill-a",
+            "transitionIds": ["edge-2", "edge-1"]
+        })).unwrap();
+        assert!(matches!(reorder, WorkflowCommandDto::ReorderTransitions { .. }));
+    }
+
+    fn test_transition(id: &str, source: &str, target: &str, handle: &str) -> Transition {
+        Transition {
+            id: TransitionId::from(id),
+            source_state_id: StateId::from(source),
+            target_state_id: Some(StateId::from(target)),
+            target_scxml_id: target.to_uppercase(),
+            logical_sources: vec![TransitionSource {
+                state_id: StateId::from(source),
+                handle: handle.into(),
+            }],
+            event: format!("{}.{}", source.to_uppercase(), handle),
+            condition: String::new(),
+            assignments: vec![],
+            sent_events: vec![],
+            target_instance_id: None,
+        }
+    }
+
+    fn targeted(id: &str, handle: &str) -> TargetedTransitionCommandDto {
+        TargetedTransitionCommandDto {
+            id: id.into(),
+            target_state_id: "b".into(),
+            event: handle.into(),
+            source_handle: handle.into(),
+            condition: String::new(),
+            assignments: vec![],
+            target_instance_id: None,
+        }
+    }
+
+    #[test]
+    fn targeted_edits_preserve_existing_scxml_order_and_append_only_new_routes() {
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        workflow.transitions = vec![
+            test_transition("guarded", "a", "b", "error"),
+            test_transition("other", "b", "a", "success"),
+            test_transition("fallback", "a", "b", "error"),
+        ];
+        workflow.transitions[0].condition = "retry".into();
+        store.replace(workflow).unwrap();
+
+        let mut guarded = targeted("guarded", "error");
+        guarded.condition = "retry".into();
+        store.apply(Some(1), WorkflowCommandDto::ReplaceTargetedTransitions {
+            source_state_id: "a".into(),
+            // Deliberately reversed input; this is not an explicit reorder.
+            transitions: vec![targeted("fallback", "error"), guarded],
+        }).unwrap();
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.workflow.transitions.iter().map(|t| t.id.as_str())
+            .collect::<Vec<_>>(), vec!["guarded", "other", "fallback"]);
+        let xml = crate::core::scxml::serialize_scxml(
+            &Workflow::from_dto(snapshot.workflow.clone()).unwrap()
+        ).unwrap();
+        assert!(xml.find("cond=\"retry\"").unwrap()
+            < xml.find("<transition event=\"A.error\" target=\"B\"/>").unwrap());
+
+        store.apply(Some(2), WorkflowCommandDto::ReplaceTargetedTransitions {
+            source_state_id: "a".into(),
+            transitions: vec![targeted("guarded", "error"), targeted("new", "success"),
+                targeted("fallback", "error")],
+        }).unwrap();
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.workflow.transitions.iter().map(|t| t.id.as_str())
+            .collect::<Vec<_>>(), vec!["guarded", "other", "fallback", "new"]);
+    }
+
+    #[test]
+    fn reorder_command_changes_only_one_sources_positions_and_is_atomic_on_failure() {
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        workflow.transitions = vec![
+            test_transition("first", "a", "b", "error"),
+            test_transition("unrelated", "b", "a", "success"),
+            test_transition("second", "a", "b", "success"),
+        ];
+        store.replace(workflow).unwrap();
+
+        let invalid = store.apply(Some(1), WorkflowCommandDto::ReorderTransitions {
+            source_state_id: "a".into(),
+            transition_ids: vec!["unrelated".into(), "second".into()],
+        });
+        assert!(invalid.unwrap_err().contains("each of its transitions"));
+        assert_eq!(store.snapshot().unwrap().unwrap().revision, 1);
+
+        let result = store.apply(Some(1), WorkflowCommandDto::ReorderTransitions {
+            source_state_id: "a".into(),
+            transition_ids: vec!["second".into(), "first".into()],
+        }).unwrap();
+        assert_eq!(result.patch.transition_order.as_ref().unwrap(),
+            &vec!["second".to_string(), "unrelated".to_string(), "first".to_string()]);
+        let snapshot = store.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.workflow.transitions.iter().map(|t| t.id.as_str())
+            .collect::<Vec<_>>(), vec!["second", "unrelated", "first"]);
+    }
+
+    #[test]
+    fn owner_recalculation_keeps_individual_equivalent_routes_and_splits_legacy_sources() {
+        use crate::core::document::reparent::recalculate_transition_owners;
+        let mut workflow = sample_workflow();
+        workflow.states.push(State {
+            id: StateId::from("compound"), scxml_id: "Compound".into(),
+            label: "Compound".into(), kind: StateKind::Compound,
+            ..sample_state_defaults()
+        });
+        workflow.states[0].parent_id = Some(StateId::from("compound"));
+        workflow.transitions = vec![
+            test_transition("one", "a", "b", "success"),
+            test_transition("two", "a", "b", "success"),
+        ];
+        recalculate_transition_owners(&mut workflow).unwrap();
+        assert_eq!(workflow.transitions.len(), 2);
+        assert_eq!(workflow.transitions[0].id.as_str(), "one");
+        assert_eq!(workflow.transitions[1].id.as_str(), "two");
+        assert!(workflow.transitions.iter().all(|t| t.source_state_id == "compound"));
+
+        let mut shared = test_transition("shared", "a", "b", "success");
+        shared.source_state_id = StateId::from("compound");
+        shared.logical_sources.push(TransitionSource {
+            state_id: StateId::from("b"), handle: "success".into(),
+        });
+        workflow.transitions = vec![shared];
+        let changed = recalculate_transition_owners(&mut workflow).unwrap();
+        assert_eq!(workflow.transitions.len(), 2);
+        assert_eq!(workflow.transitions[0].source_state_id.as_str(), "compound");
+        assert_eq!(workflow.transitions[1].source_state_id.as_str(), "b");
+        assert_eq!(workflow.transitions[0].logical_sources.len(), 1);
+        assert_eq!(workflow.transitions[1].logical_sources.len(), 1);
+        assert!(changed.iter().any(|id| id.starts_with("shared__split")));
+    }
+
+    #[test]
+    fn parallel_exits_are_owned_by_their_lanes_and_cross_lane_jumps_are_rejected() {
+        use crate::core::document::reparent::recalculate_transition_owners;
+        let mut workflow = sample_workflow();
+        workflow.states.extend([
+            State { id: StateId::from("p"), scxml_id: "P".into(),
+                kind: StateKind::Parallel, ..sample_state_defaults() },
+            State { id: StateId::from("l1"), scxml_id: "L1".into(),
+                kind: StateKind::ParallelLane, parent_id: Some(StateId::from("p")),
+                ..sample_state_defaults() },
+            State { id: StateId::from("l2"), scxml_id: "L2".into(),
+                kind: StateKind::ParallelLane, parent_id: Some(StateId::from("p")),
+                ..sample_state_defaults() },
+            State { id: StateId::from("inside-a"), scxml_id: "InsideA".into(),
+                parent_id: Some(StateId::from("l1")), ..sample_state_defaults() },
+            State { id: StateId::from("inside-b"), scxml_id: "InsideB".into(),
+                parent_id: Some(StateId::from("l2")), ..sample_state_defaults() },
+        ]);
+        workflow.transitions = vec![
+            test_transition("exit-a", "inside-a", "b", "success"),
+            test_transition("exit-b", "inside-b", "b", "success"),
+        ];
+        recalculate_transition_owners(&mut workflow).unwrap();
+        assert_eq!(workflow.transitions[0].source_state_id.as_str(), "l1");
+        assert_eq!(workflow.transitions[1].source_state_id.as_str(), "l2");
+
+        workflow.transitions.push(test_transition("illegal", "inside-a", "inside-b", "error"));
+        let err = recalculate_transition_owners(&mut workflow).unwrap_err();
+        assert!(err.contains("crosses lanes"));
+    }
+
+    #[test]
+    fn source_reorder_never_reorders_a_legacy_multi_source_transition() {
+        let store = WorkflowDocumentStore::default();
+        let mut workflow = sample_workflow();
+        let mut shared = test_transition("shared", "a", "b", "success");
+        shared.logical_sources.push(TransitionSource {
+            state_id: StateId::from("b"), handle: "success".into(),
+        });
+        workflow.transitions = vec![shared];
+        store.replace(workflow).unwrap();
+        let err = store.apply(Some(1), WorkflowCommandDto::ReorderTransitions {
+            source_state_id: "a".into(), transition_ids: vec!["shared".into()],
+        }).unwrap_err();
+        assert!(err.contains("must be split"));
+        assert_eq!(store.snapshot().unwrap().unwrap().revision, 1);
+    }
+
 }

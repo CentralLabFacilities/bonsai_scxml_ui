@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::core::editor_export::build_inserted_state;
 use crate::core::editor_export::types::EditorExportNodeDto;
 use crate::core::model::{
-    EditorMetadata, EditorPosition, State, StateId, StateKind, Transition, Workflow, WorkflowIndex,
+    EditorMetadata, EditorPosition, State, StateId, StateKind, Transition, TransitionId, Workflow, WorkflowIndex,
 };
 use crate::core::transitions::events::scxml_transition_event;
 
@@ -149,6 +149,26 @@ fn has_parallel_scope(workflow: &Workflow, index: &WorkflowIndex, state_id: &Sta
     false
 }
 
+/// Return the region directly under a Parallel that contains `state_id`.
+/// The region can be a lane wrapper or a flattened semantic lane state.
+fn parallel_region_of(
+    workflow: &Workflow,
+    index: &WorkflowIndex,
+    state_id: &StateId,
+    parallel_id: &StateId,
+) -> Option<StateId> {
+    let mut current = state_id.clone();
+    let mut visited = HashSet::new();
+    while visited.insert(current.clone()) {
+        let parent_id = index.parent_of(workflow, &current)?;
+        if parent_id == parallel_id {
+            return Some(current);
+        }
+        current = parent_id.clone();
+    }
+    None
+}
+
 fn transition_owner_for_logical_source(
     workflow: &Workflow,
     index: &WorkflowIndex,
@@ -174,12 +194,36 @@ fn transition_owner_for_logical_source(
         let parent = index
             .state(workflow, &parent_id)
             .ok_or_else(|| format!("Unknown transition ancestor '{parent_id}'"))?;
-        if matches!(parent.kind, StateKind::Compound | StateKind::Parallel) {
-            let target_inside = target_id
-                .is_some_and(|target| is_state_within(workflow, index, target, &parent_id));
-            if !target_inside {
+        let target_inside = target_id
+            .is_some_and(|target| is_state_within(workflow, index, target, &parent_id));
+        match parent.kind {
+            StateKind::Compound if !target_inside => {
                 owner = parent_id.clone();
             }
+            StateKind::Parallel => {
+                let source_region = parallel_region_of(workflow, index, source_id, &parent_id);
+                if target_inside {
+                    // A transition may stay within a lane, but must not jump
+                    // into another active region of the same Parallel.
+                    let target_region = target_id
+                        .and_then(|target| parallel_region_of(workflow, index, target, &parent_id));
+                    if source_region.is_some()
+                        && target_region.is_some()
+                        && source_region != target_region
+                    {
+                        return Err(format!(
+                            "Transition from '{}' crosses lanes of Parallel '{}'",
+                            source.scxml_id, parent.scxml_id
+                        ));
+                    }
+                } else {
+                    // The exit belongs to the originating lane, not to the
+                    // Parallel itself. A lane can be a wrapper or flattened
+                    // to its single semantic child in the editor export.
+                    owner = source_region.unwrap_or_else(|| parent_id.clone());
+                }
+            }
+            _ => {}
         }
         current = parent.parent_id.clone();
     }
@@ -187,36 +231,35 @@ fn transition_owner_for_logical_source(
     Ok(owner)
 }
 
-fn container_transition_key(transition: &Transition) -> String {
-    let assignments = transition
-        .assignments
-        .iter()
-        .map(|assignment| format!("{}={}", assignment.location, assignment.expression))
-        .collect::<Vec<_>>()
-        .join("\u{1f}");
-    format!(
-        "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{}",
-        transition.source_state_id.as_str(),
-        transition.event,
-        transition.target_scxml_id,
-        transition.condition,
-        assignments
-    )
-}
-
+/// Recalculate source ownership without merging different user-authored routes.
+/// Existing legacy multi-source records are kept when they still share one
+/// SCXML owner and event. If a reparent makes those sources incompatible, split
+/// the record next to its original position, retaining the original id for the
+/// first route and allocating stable collision-free ids for the others.
 pub(super) fn recalculate_transition_owners(
     workflow: &mut Workflow,
 ) -> Result<Vec<String>, String> {
     let index = WorkflowIndex::new(workflow);
-    let mut plans = Vec::new();
+    let mut used_ids = workflow
+        .transitions
+        .iter()
+        .map(|transition| transition.id.as_str().to_string())
+        .collect::<HashSet<_>>();
+    let mut changed = Vec::new();
+    let mut next = Vec::with_capacity(workflow.transitions.len());
 
-    for (transition_index, transition) in workflow.transitions.iter().enumerate() {
-        if transition.logical_sources.is_empty() {
+    for transition in &workflow.transitions {
+        // Targetless Nop/<send> forwarding is not a boundary exit. Do not
+        // hoist its event to a container when unrelated hierarchy changes.
+        if transition.logical_sources.is_empty()
+            || (transition.target_state_id.is_none() && transition.target_scxml_id.is_empty())
+        {
+            next.push(transition.clone());
             continue;
         }
 
-        let mut resolved_owner: Option<StateId> = None;
-        let mut resolved_event: Option<String> = None;
+        let mut groups: Vec<(StateId, String, Vec<crate::core::model::TransitionSource>)> =
+            Vec::new();
         for logical_source in &transition.logical_sources {
             let source = index
                 .state(workflow, &logical_source.state_id)
@@ -233,77 +276,45 @@ pub(super) fn recalculate_transition_owners(
                 transition.target_state_id.as_ref(),
             )?;
             let event = scxml_transition_event(&logical_source.handle, &source.scxml_id);
-
-            if resolved_owner
-                .as_ref()
-                .is_some_and(|current| current != &owner)
-                || resolved_event
-                    .as_ref()
-                    .is_some_and(|current| current != &event)
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|(current_owner, current_event, _)| {
+                    *current_owner == owner && *current_event == event
+                })
             {
-                return Err(format!(
-                    "Transition '{}' requires splitting after reparenting",
-                    transition.id
-                ));
+                group.2.push(logical_source.clone());
+            } else {
+                groups.push((owner, event, vec![logical_source.clone()]));
             }
-
-            resolved_owner = Some(owner);
-            resolved_event = Some(event);
         }
 
-        let owner = resolved_owner.unwrap_or_else(|| transition.source_state_id.clone());
-        let event = resolved_event.unwrap_or_else(|| transition.event.clone());
-        if transition.source_state_id != owner || transition.event != event {
-            plans.push((transition_index, owner, event));
-        }
-    }
-
-    let mut changed = Vec::new();
-    for (transition_index, owner, event) in plans {
-        let transition = &mut workflow.transitions[transition_index];
-        transition.source_state_id = owner;
-        transition.event = event;
-        changed.push(transition.id.as_str().to_string());
-    }
-
-    // Equivalent child exits can become the same SCXML transition after a
-    // reparent/wrap. Rust owns logical-source provenance now, so merge those
-    // transitions here instead of falling back to a full editor export.
-    let container_state_ids = workflow
-        .states
-        .iter()
-        .filter(|state| matches!(state.kind, StateKind::Compound | StateKind::Parallel))
-        .map(|state| state.id.clone())
-        .collect::<HashSet<_>>();
-    let mut seen_container_transitions = HashMap::<String, usize>::new();
-    let mut merged = Vec::<Transition>::with_capacity(workflow.transitions.len());
-
-    for transition in workflow.transitions.drain(..) {
-        let is_container_owned = container_state_ids.contains(&transition.source_state_id);
-
-        if is_container_owned {
-            let key = container_transition_key(&transition);
-            if let Some(existing_index) = seen_container_transitions.get(&key).copied() {
-                let removed_id = transition.id.as_str().to_string();
-                let kept = &mut merged[existing_index];
-                for source in transition.logical_sources {
-                    if !kept.logical_sources.iter().any(|existing| {
-                        existing.state_id == source.state_id && existing.handle == source.handle
-                    }) {
-                        kept.logical_sources.push(source);
-                    }
+        for (group_index, (owner, event, sources)) in groups.into_iter().enumerate() {
+            let mut updated = transition.clone();
+            if group_index > 0 {
+                let base = format!("{}__split{group_index}", transition.id);
+                let mut id = base.clone();
+                let mut suffix = 2;
+                while !used_ids.insert(id.clone()) {
+                    id = format!("{base}_{suffix}");
+                    suffix += 1;
                 }
-                changed.push(kept.id.as_str().to_string());
-                changed.push(removed_id);
-                continue;
+                updated.id = TransitionId::from(id.as_str());
+                changed.push(id);
             }
-            seen_container_transitions.insert(key, merged.len());
+            updated.source_state_id = owner;
+            updated.event = event;
+            updated.logical_sources = sources;
+            if updated.source_state_id != transition.source_state_id
+                || updated.event != transition.event
+                || updated.logical_sources != transition.logical_sources
+            {
+                changed.push(updated.id.as_str().to_string());
+            }
+            next.push(updated);
         }
-
-        merged.push(transition);
     }
 
-    workflow.transitions = merged;
+    workflow.transitions = next;
     Ok(changed)
 }
 

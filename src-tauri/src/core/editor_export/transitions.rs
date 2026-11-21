@@ -91,36 +91,35 @@ fn direct_logical_source(
     }]
 }
 
-fn transition_key(transition: &TransitionDto) -> String {
-    let assignments = transition
-        .assignments
-        .iter()
-        .map(|item| format!("{}={}", item.location, item.expression))
-        .collect::<Vec<_>>()
-        .join("\u{1f}");
-    format!(
-        "{}\u{1e}{}\u{1e}{}\u{1e}{}",
-        transition.event, transition.target_scxml_id, transition.condition, assignments
-    )
-}
-
-fn push_transition_with_merged_sources(
+// Two different editor edges are two separately editable SCXML transitions,
+// even if they currently have the same event, guard, target and assignments.
+// Only an exact repeat of the same edge id can be a visual duplicate. The
+// final export ID allocator handles other collisions without conflating their
+// logical sources.
+fn push_transition_by_id(
     result: &mut Vec<TransitionDto>,
     seen: &mut HashMap<String, usize>,
     transition: TransitionDto,
 ) {
-    let key = transition_key(&transition);
-    if let Some(existing_index) = seen.get(&key).copied() {
-        let existing = &mut result[existing_index];
-        for source in transition.logical_sources {
-            if !existing.logical_sources.contains(&source) {
-                existing.logical_sources.push(source);
-            }
+    if let Some(index) = seen.get(&transition.id).copied() {
+        let previous = &result[index];
+        if previous.source_state_id == transition.source_state_id
+            && previous.event == transition.event
+            && previous.target_state_id == transition.target_state_id
+            && previous.target_scxml_id == transition.target_scxml_id
+            && previous.logical_sources.iter().map(|source| (&source.state_id, &source.handle))
+                .eq(transition.logical_sources.iter().map(|source| (&source.state_id, &source.handle)))
+            && previous.condition == transition.condition
+            && previous.assignments.iter().map(|value| (&value.location, &value.expression))
+                .eq(transition.assignments.iter().map(|value| (&value.location, &value.expression)))
+        {
+            return;
         }
-        return;
+        // Different semantic transitions with a colliding editor id must not
+        // disappear here. build_workflow_from_editor makes IDs unique later.
+    } else {
+        seen.insert(transition.id.clone(), result.len());
     }
-
-    seen.insert(key, result.len());
     result.push(transition);
 }
 
@@ -332,7 +331,7 @@ fn build_container_transitions(
             sent_events: Vec::new(),
             target_instance_id: None,
         };
-        push_transition_with_merged_sources(&mut result, &mut seen, transition);
+        push_transition_by_id(&mut result, &mut seen, transition);
     }
 
     for (event_index, event) in node.events.iter().enumerate() {
@@ -399,7 +398,7 @@ fn build_container_transitions(
             sent_events: Vec::new(),
             target_instance_id: None,
         };
-        push_transition_with_merged_sources(&mut result, &mut seen, transition);
+        push_transition_by_id(&mut result, &mut seen, transition);
     }
 
     result

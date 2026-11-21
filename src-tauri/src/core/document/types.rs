@@ -54,6 +54,9 @@ pub(crate) struct WorkflowPatchDto {
     pub transitions: Vec<TransitionDto>,
     #[serde(default)]
     pub removed_transition_ids: Vec<String>,
+    /// Canonical order after an explicit reorder. Only sent for that command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_order: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_model: Option<Vec<DataModelEntryDto>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +92,18 @@ pub(crate) struct TargetedTransitionCommandDto {
     #[serde(default)]
     #[serde(rename = "targetInstanceId")]
     pub target_instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TransitionMemberDto {
+    /// The canonical Rust transition; a legacy record may have many sources.
+    pub transition_id: String,
+    pub source_state_id: String,
+    /// Optional for legacy records; required when one state contributes more
+    /// than one handle to the same combined transition.
+    #[serde(default)]
+    pub source_handle: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -273,6 +288,25 @@ pub(crate) enum WorkflowCommandDto {
         extra_slot_declarations: Vec<EditorExportSlotDeclarationDto>,
         #[serde(default, rename = "slotDefinitions")]
         slot_definitions: Option<Vec<crate::core::model::SlotDefinitionDto>>,
+    },
+    /// Batch-edit individual underlying routes, never an editor-only group.
+    RedirectTransitionMembers {
+        #[serde(default)]
+        members: Vec<TransitionMemberDto>,
+        #[serde(rename = "targetStateId")]
+        target_state_id: String,
+    },
+    RemoveTransitionMembers {
+        #[serde(default)]
+        members: Vec<TransitionMemberDto>,
+    },
+    /// Explicitly reorder the transitions originating from one logical state.
+    /// IDs must enumerate that source's entire current transition list.
+    ReorderTransitions {
+        #[serde(rename = "sourceStateId")]
+        source_state_id: String,
+        #[serde(default, rename = "transitionIds")]
+        transition_ids: Vec<String>,
     },
     ReplaceTargetedTransitions {
         #[serde(rename = "sourceStateId")]
