@@ -7,7 +7,7 @@ import {
 } from "../../utils/sharedSlotBindings.js";
 
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
-import { canonicalizeVisibleEdgeChanges } from "../../utils/transitionVisualOwnership.js";
+import { canonicalizeVisibleEdgeChanges, projectContainerTransitionGroups } from "../../utils/transitionVisualOwnership.js";
 import { isWildcardTransitionEvent } from "../../utils/transitionEvents";
 import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions } from "../../utils/transitionDeletion";
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
@@ -41,6 +41,7 @@ export function useEditorFlowChanges({
   updateNodeInternals,
   syncRemovedStates,
   syncTransitionSources,
+  onOpenTransitionGroup,
 }) {
   // When a visual slot clone is deleted, its connected semantic slot edges
   // are retargeted to the canonical slot instead of disconnecting the skill.
@@ -426,8 +427,36 @@ export function useEditorFlowChanges({
       const currentSlotEdges = live.slotEdges || [];
       const liveTransitionEdges = live.edges || edges;
       const liveNodes = live.nodes || nodesRef.current;
+
+      // Container-group edges are derived presentation edges, absent from the
+      // SCXML document. Deleting one must select its actual members instead
+      // of silently ignoring the synthetic edge ID. This also handles Delete
+      // on a selected group; right-click opens the same dialog directly.
+      const groupedRemovals = changes.filter((change) =>
+        change.type === "remove" && String(change.id).startsWith("container-group-"),
+      );
+      if (groupedRemovals.length) {
+        const projected = projectContainerTransitionGroups(
+          liveTransitionEdges,
+          new Map(liveNodes.map((node) => [node.id, node])),
+        );
+        for (const removal of groupedRemovals) {
+          const group = projected.find((edge) => edge.id === removal.id && edge.data?.editorGroupedTransition);
+          if (!group) continue;
+          onOpenTransitionGroup?.({
+            kind: "inspect",
+            contextId: group.data.editorGroupContextId,
+            targetId: group.data.editorGroupTargetId,
+            memberEdgeIds: group.data.editorGroupMemberEdgeIds || [],
+          });
+        }
+      }
+      const remainingChanges = changes.filter((change) =>
+        !(change.type === "remove" && String(change.id).startsWith("container-group-")),
+      );
+      if (remainingChanges.length === 0) return;
       const canonicalChanges = canonicalizeVisibleEdgeChanges(
-        changes,
+        remainingChanges,
         liveTransitionEdges,
         liveNodes,
         currentSlotEdges,
@@ -677,6 +706,7 @@ export function useEditorFlowChanges({
       syncTransitionSources,
       getDocumentSnapshot,
       syncSlotsAfterCommit,
+      onOpenTransitionGroup,
     ],
   );
 

@@ -506,14 +506,17 @@ function ManualEditableTransitionEdge(props) {
 
   return (
     <>
-      <BaseEdge
-        id={id}
-        path={combinedPath}
-        markerStart={markerStart}
-        markerEnd={markerEnd}
-        style={style}
-        interactionWidth={interactionWidth}
-      />
+      <g>
+        {data?.editorGroupedTransition && <title>{`Events:\n${data.editorGroupEventSummary || "None"}`}</title>}
+        <BaseEdge
+          id={id}
+          path={combinedPath}
+          markerStart={markerStart}
+          markerEnd={markerEnd}
+          style={style}
+          interactionWidth={interactionWidth}
+        />
+      </g>
 
       <TransitionAnnotationBadges
         data={data}
@@ -525,9 +528,12 @@ function ManualEditableTransitionEdge(props) {
       <EdgeLabelRenderer>
         {label && (
           <div
+            title={data?.editorGroupedTransition ? `Events:\n${data.editorGroupEventSummary || "None"}` : undefined}
             style={{
               position: "absolute",
               transform: `translate(-50%, -50%) ` + `translate(${labelPoint.x}px, ${labelPoint.y}px)`,
+              // The label must not swallow double-clicks destined for the
+              // underlying React Flow edge (and its grouped inspector).
               pointerEvents: "none",
               fontSize: 11,
               color: "#cbd5e1",
@@ -729,11 +735,14 @@ function AutoEditableTransitionEdge(props) {
 
   return (
     <>
-      {useLightweightBackgroundRouting ? (
-        <LightweightBackgroundTransitionEdge {...props} />
-      ) : (
-        <SmartTransitionEdge {...props} />
-      )}
+      <g>
+        {data?.editorGroupedTransition && <title>{`Events:\n${data.editorGroupEventSummary || "None"}`}</title>}
+        {useLightweightBackgroundRouting ? (
+          <LightweightBackgroundTransitionEdge {...props} />
+        ) : (
+          <SmartTransitionEdge {...props} />
+        )}
+      </g>
 
       <TransitionAnnotationBadges
         data={data}

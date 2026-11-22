@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { FiActivity, FiArrowRight, FiExternalLink, FiLayers } from "react-icons/fi";
+import { FiActivity, FiExternalLink, FiLayers } from "react-icons/fi";
 import ParallelLaneEditor from "./ParallelLaneEditor.jsx";
-import { NodeReferenceCard } from "./DetailsPanelPrimitives.jsx";
+import TransitionHierarchy from "./TransitionHierarchy.jsx";
 import { createDetailsTargetIndex, getExitTokenType, getSkillPackageName } from "./selectors.js";
 
 const formatResourceKeys = (items) => {
@@ -452,7 +452,7 @@ function GeneralDetailsSection({
       {!hasNopSend && !isParallelLane && (
         <div className="events-container">
           <div className="compact-slot-header">
-            <h3>Exit Tokens</h3>
+            <h3>{isContainerState ? "Transitions" : "Exit Tokens"}</h3>
 
             {canOpenTransitionPanel && (
               <button
@@ -472,74 +472,26 @@ function GeneralDetailsSection({
                 }}
               >
                 <FiActivity size={12} />
-                Transitions
+                {isContainerState ? "Edit transitions" : "Transitions"}
               </button>
             )}
           </div>
 
           <div className="event-list">
-            {isContainerState &&
-              containerOutgoingTransitions.map((transition) => (
-                <div
-                  className={`slot-text-field compact-slot-card exit-token-card exit-token-${getExitTokenType(
-                    transition.eventId,
-                  )}`}
-                  key={`container-${transition.edgeId}`}
-                  onMouseEnter={(event) => onHoverTransitionNode?.(transition.targetNodeId, event)}
-                  onMouseLeave={(event) => onHoverTransitionNode?.(null, event)}
-                >
-                  <div className="compact-slot-header">
-                    <span className="compact-slot-name detail-card-title">{transition.eventDisplayName}</span>
-
-                    <div className="exit-token-header-actions">
-                      <TransitionDetailBadges
-                        transitions={[transition]}
-                        onHover={onHoverTransitionEdge}
-                        onOpen={(item, section) =>
-                          onOpenTransitionPanel?.(selectedNode.id, "", null, {
-                            containerMode: true,
-                            containerTransitions: containerOutgoingTransitions,
-                            edgeId: item.edgeId,
-                            focusSection: section,
-                          })
-                        }
-                      />
-                      <span
-                        className={`detail-badge exit-token-badge exit-token-badge-${getExitTokenType(
-                          transition.eventId,
-                        )}`}
-                      >
-                        Exit Token
-                      </span>
-                    </div>
-                  </div>
-
-                  <div
-                    className="exit-token-node-references exit-token-route-references"
-                    aria-label={`${transition.sourceDisplayName} to ${transition.targetDisplayName}`}
-                  >
-                    <NodeReferenceCard
-                      nodeId={transition.sourceNodeId}
-                      name={transition.sourceDisplayName}
-                      badge="Source skill"
-                      className="slot-text-field compact-slot-card slot-access-skill-card exit-token-node-reference exit-token-route-reference"
-                      onNavigate={onNavigateTransitionNode}
-                      onHover={onHoverTransitionNode}
-                      hoverFallbackId={transition.targetNodeId}
-                    />
-                    <FiArrowRight className="exit-token-route-arrow" size={16} aria-hidden="true" />
-                    <NodeReferenceCard
-                      nodeId={transition.targetNodeId}
-                      name={transition.targetDisplayName}
-                      badge="Target"
-                      className="slot-text-field compact-slot-card slot-access-skill-card exit-token-node-reference exit-token-route-reference"
-                      onNavigate={onNavigateTransitionNode}
-                      onHover={onHoverTransitionNode}
-                      hoverFallbackId={transition.targetNodeId}
-                    />
-                  </div>
-                </div>
-              ))}
+            {isContainerState && (
+              <TransitionHierarchy
+                transitions={containerOutgoingTransitions}
+                onNavigateNode={onNavigateTransitionNode}
+                onHoverNode={onHoverTransitionNode}
+                onHoverEdge={onHoverTransitionEdge}
+                onEdit={(item, section) => onOpenTransitionPanel?.(selectedNode.id, "", null, {
+                  containerMode: true,
+                  containerTransitions: containerOutgoingTransitions,
+                  edgeId: item.edgeId,
+                  ...(section ? { focusSection: section } : {}),
+                })}
+              />
+            )}
 
             {!isContainerState &&
               editableExitTokens.map((event, index) => (

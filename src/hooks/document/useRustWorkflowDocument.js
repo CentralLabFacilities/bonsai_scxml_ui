@@ -83,6 +83,12 @@ const getCanonicalPatchPolicy = (command) => {
       return { stateMode: "none", applyTransitions: false, skipProjection: true };
     case "replaceDataModel":
       return { stateMode: "none", applyTransitions: false };
+    case "redirectTransitionMembers":
+    case "removeTransitionMembers":
+      // These are validated before the grouped-transition dialog commits its
+      // local projection. Do not apply Rust's semantic patch to the OLD UI
+      // graph and then overwrite it when that dialog closes.
+      return { stateMode: "none", applyTransitions: false, skipProjection: true };
     case "replaceTargetedTransitions":
     case "replaceEditorTransitions":
       return { stateMode: "none", applyTransitions: true };
@@ -306,7 +312,7 @@ export function useRustWorkflowDocument({
   );
 
   const applyCommandNow = useCallback(
-    async (command) => {
+    async (command, { rejectOnFailure = false } = {}) => {
       const generation = activeQueueGenerationRef.current;
       if (!isTauri() || !command || generation !== documentGenerationRef.current) return null;
 
@@ -378,6 +384,13 @@ export function useRustWorkflowDocument({
             revision: revisionRef.current,
             error: String(error?.message || error || "Unknown error"),
           });
+        }
+        if (rejectOnFailure) {
+          // Bulk transition edits must not optimistically modify React when
+          // Rust rejects a subset. Restore the current authoritative editor
+          // snapshot, then let the caller present the failure to the user.
+          await resyncFromEditor(error);
+          throw error;
         }
         return resyncFromEditor(error);
       }
@@ -980,6 +993,13 @@ export function useRustWorkflowDocument({
     [applyCommandNow, enqueue],
   );
 
+  // Only for operations whose UI mutation must be all-or-nothing, such as
+  // selected members of a hierarchical container transition group.
+  const applyWorkflowCommandStrict = useCallback(
+    (command) => enqueue(() => applyCommandNow(command, { rejectOnFailure: true })),
+    [applyCommandNow, enqueue],
+  );
+
   const syncTransitionSources = useCallback(
     (sourceStateIds, { preserveContainerOrder = false } = {}) =>
       enqueue(async () => {
@@ -1079,6 +1099,7 @@ export function useRustWorkflowDocument({
 
   return {
     applyWorkflowCommand,
+    applyWorkflowCommandStrict,
     syncEditorState,
     syncEditorStateAfterCommit,
     syncInsertedEditorStatesAfterCommit,

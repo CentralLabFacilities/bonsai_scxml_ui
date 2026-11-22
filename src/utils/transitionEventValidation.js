@@ -11,7 +11,7 @@ export const isEditorInternalEvent = (value) =>
     .some(
       (segment) =>
         /^(?:skill-node|parallel-lane|slot-node|edge)-[0-9a-f]{8}-[0-9a-f-]{8,}$/i.test(segment) ||
-        /^(?:compound-entry|target-|edge-internal-boundary-|skill-node-)/.test(segment),
+        /^(?:compound-entry|target-|edge-internal-boundary-|skill-node-|imported-skill-node-)/.test(segment),
     );
 
 /** One SCXML event descriptor; multi-descriptor transitions are not offered here. */

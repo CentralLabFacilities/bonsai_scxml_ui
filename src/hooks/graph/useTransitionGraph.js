@@ -8,6 +8,7 @@ import {
   getLaneForNode,
   getTransitionTargetHandleForNode,
   isCompoundInitialChildCandidate,
+  isNodeInsideContainer,
 } from "../../utils/editorGeometry";
 import { getSkillPackageName } from "../../utils/editorScxml";
 import {
@@ -18,7 +19,6 @@ import {
   makeSelfLoopControlPoints,
 } from "../../utils/transitionSemantics";
 import { rebuildBoundaryTransitionsIncremental } from "../../utils/boundaryTransitions";
-import { findExistingSharedParallelExit } from "../../utils/transitionConnectPolicy.js";
 import { getBoundarySourceEvent, getExitedBoundarySteps } from "./transitionGraph/boundaryRouting";
 import { buildConditionDrawerData, createClosedConditionDrawerState } from "./transitionGraph/conditionDrawer";
 import { useSlotConnections } from "./transitionGraph/useSlotConnections";
@@ -51,6 +51,7 @@ export function useTransitionGraph({
   cancelFlowConnection,
   onSlotConnectionError,
   setNodeAsInitial,
+  onOpenTransitionGroup,
 }) {
   const reconnectingEdgeRef = useRef(null);
   const drawerSessionRef = useRef(0);
@@ -130,6 +131,17 @@ export function useTransitionGraph({
 
   const isValidConnection = useCallback(
     (connection) => {
+      const possibleContainer = nodes.find((node) => node.id === connection.source);
+      if (connection.sourceHandle === "container-create-transition") {
+        const target = nodes.find((node) => node.id === connection.target);
+        return Boolean(
+          ["compound", "parallel", "parallelLane"].includes(possibleContainer?.type) &&
+          target &&
+          ["target", "transition-target"].includes(connection.targetHandle) &&
+          target.id !== possibleContainer.id &&
+          !isNodeInsideContainer(target, possibleContainer.id, nodes)
+        );
+      }
       const possibleInitialCompound = nodes.find((node) => node.id === connection.source && node.type === "compound");
 
       // The compound entry handle is source-only and may only connect
@@ -234,6 +246,17 @@ export function useTransitionGraph({
       reconnectingEdgeRef.current = null;
 
       if (handleSlotReconnect(oldEdge, connection)) {
+        return;
+      }
+
+      if (oldEdge?.data?.editorGroupedTransition) {
+        onOpenTransitionGroup?.({
+          kind: "redirect",
+          contextId: oldEdge.data.editorGroupContextId,
+          targetId: connection.target,
+          previousTargetId: oldEdge.data.editorGroupTargetId,
+          memberEdgeIds: oldEdge.data.editorGroupMemberEdgeIds || [],
+        });
         return;
       }
 
@@ -365,11 +388,38 @@ export function useTransitionGraph({
       syncTransitionsForSource,
       handleSlotReconnect,
       setNodeAsInitial,
+      onOpenTransitionGroup,
     ],
   );
 
   const onConnect = useCallback(
     (params) => {
+      const sourceContainer = nodes.find((node) => node.id === params.source);
+      if (
+        params.sourceHandle === "container-create-transition" &&
+        ["compound", "parallel", "parallelLane"].includes(sourceContainer?.type)
+      ) {
+        const target = nodes.find((node) => node.id === params.target);
+        if (target && target.id !== sourceContainer.id && !isNodeInsideContainer(target, sourceContainer.id, nodes)) {
+          onOpenTransitionGroup?.({ kind: "create", contextId: sourceContainer.id, targetId: target.id });
+        }
+        return;
+      }
+      if (["compound", "parallelLane"].includes(sourceContainer?.type)) {
+        const boundaryEvent = (sourceContainer.data?.events || []).find(
+          (event) => event.id === params.sourceHandle && Array.isArray(event.transitionMembers),
+        );
+        if (boundaryEvent) {
+          onOpenTransitionGroup?.({
+            kind: "redirect",
+            contextId: sourceContainer.id,
+            previousTargetId: boundaryEvent.target,
+            targetId: params.target,
+            memberEdgeIds: boundaryEvent.transitionMembers.map((member) => member.edgeId),
+          });
+          return;
+        }
+      }
       const sourceCompoundForInitial = nodes.find((node) => node.id === params.source && node.type === "compound");
 
       if (sourceCompoundForInitial && params.sourceHandle === "compound-entry") {
@@ -454,41 +504,10 @@ export function useTransitionGraph({
       const boundaryStepsToCreate =
         currentBoundaryIndex >= 0 ? exitedBoundarySteps.slice(currentBoundaryIndex + 1) : exitedBoundarySteps;
 
-      // A repeated gesture from the SAME skill can create another
-      // ordered, conditional transition, even to the same target.
-      // A gesture from a DIFFERENT skill in another lane emitting the
-      // same event instead addresses the already shared Parallel exit.
-      // It must not create a second SCXML handler for that event.
-      const sharedParallelId = [...exitedBoundarySteps].reverse().find((step) => step.kind === "parallel")
-        ?.container?.id;
-      const shared = findExistingSharedParallelExit({
-        edges,
-        nodes,
-        sourceId: logicalSourceId,
-        sourceHandle: logicalSourceHandle,
-        targetId: params.target,
-        parallelId: sharedParallelId,
-        logicalSourceIdOf: getLogicalEdgeSourceId,
-        logicalSourceHandleOf: getLogicalEdgeSourceHandle,
-        exitedParallelIdsOf: (sourceId) => {
-          const state = nodes.find((node) => node.id === sourceId);
-          return state
-            ? getExitedBoundarySteps(state, semanticTargetNode, nodes)
-                .filter((step) => step.kind === "parallel")
-                .map((step) => step.container.id)
-            : [];
-        },
-      });
-      if (shared) {
-        openConditionDrawer(getLogicalEdgeSourceId(shared), String(getLogicalEdgeSourceHandle(shared)), params.target);
-        return;
-      }
-
-      // Store ONE semantic edge and project it across every exited
-      // Compound/Parallel boundary. The projection also connects every
-      // matching skill in sibling parallel lanes (respecting nearer
-      // unconditional handlers); helper edges must never be persisted
-      // as separate SCXML transitions.
+      // Every newly drawn skill transition is independent, including two
+      // skills in different lanes that happen to emit the same event.
+      // Rust validates whether their SCXML event dispatch is distinguishable.
+      // Never merge based only on event/target equality.
       if (boundarySource || boundaryStepsToCreate.length > 0) {
         const semanticEdge = {
           id: `edge-${logicalSourceId}-${logicalSourceHandle}-${params.target}-${crypto.randomUUID()}`,
@@ -989,15 +1008,25 @@ export function useTransitionGraph({
       openConditionDrawer,
       drawerData.isOpen,
       drawerData.sourceNodeId,
+      onOpenTransitionGroup,
     ],
   );
 
   const onEdgeDoubleClick = useCallback(
     (event, edge) => {
+      if (edge?.data?.editorGroupedTransition) {
+        onOpenTransitionGroup?.({
+          kind: "inspect",
+          contextId: edge.data.editorGroupContextId,
+          targetId: edge.data.editorGroupTargetId,
+          memberEdgeIds: edge.data.editorGroupMemberEdgeIds || [],
+        });
+        return;
+      }
       selectTransitionEdge(edge.id);
       openConditionDrawer(getLogicalEdgeSourceId(edge), getLogicalEdgeSourceHandle(edge), edge.target);
     },
-    [openConditionDrawer, selectTransitionEdge],
+    [openConditionDrawer, selectTransitionEdge, onOpenTransitionGroup],
   );
 
   const handleConfirmDrawer = createTransitionDrawerCommitHandler({

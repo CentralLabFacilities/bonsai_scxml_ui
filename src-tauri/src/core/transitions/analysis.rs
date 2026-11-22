@@ -16,6 +16,26 @@ fn first_non_empty<'a>(values: impl IntoIterator<Item = &'a str>, fallback: &'a 
         .to_string()
 }
 
+// Editor-generated boundary/handle IDs must not be interpreted as SCXML
+// events, including when older imports stored the ID in raw_event/name.
+fn is_internal_event_descriptor(value: &str) -> bool {
+    value.trim().split('.').any(|segment| {
+        segment.starts_with("imported-skill-node-")
+            || segment.starts_with("skill-node-")
+            || segment.starts_with("edge-internal-boundary-")
+            || segment.starts_with("compound-entry")
+    })
+}
+
+fn real_event_descriptor(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || is_internal_event_descriptor(trimmed) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn logical_source(edge: &TransitionEdgeDto) -> String {
     first_non_empty(
         [
@@ -185,41 +205,66 @@ impl<'a> TransitionCollector<'a> {
         } else {
             source_handle.trim().to_string()
         };
+        // An imported boundary handle is a React Flow routing identifier,
+        // never the SCXML event descriptor shown to the user. Keep semantic
+        // matching keyed by the original handle, but use the real raw event
+        // for display and event editing when it is known.
+        let is_imported_handle = is_internal_event_descriptor(&normalized_handle);
+        let source_node = self.nodes_by_id.get(source_id);
+        let source_event = source_node.and_then(|node| {
+            node.events
+                .iter()
+                .find(|event| event.id == normalized_handle)
+                .and_then(|event| {
+                    real_event_descriptor(&event.raw_event)
+                        .or_else(|| real_event_descriptor(&event.name))
+                        .or_else(|| real_event_descriptor(&event.id))
+                })
+        });
+        let original_event = real_event_descriptor(raw_event).or(source_event);
+        let display_handle = if is_imported_handle {
+            original_event.unwrap_or("Unresolved imported event")
+        } else {
+            normalized_handle.as_str()
+        };
         let semantic_key = format!("{source_id}::{normalized_handle}::{target_id}");
         if is_fallback && self.seen.contains(&semantic_key) {
             return;
         }
         self.seen.insert(semantic_key);
 
-        let source_node = self.nodes_by_id.get(source_id);
         let target_node = self.nodes_by_id.get(target_id);
         let skill_base = source_skill_base(source_node);
-        let raw_event_name = if raw_event.trim().is_empty() {
-            normalized_handle.as_str()
-        } else {
-            raw_event.trim()
-        };
+        let raw_event_name = original_event.unwrap_or(normalized_handle.as_str());
         let event_suffix = transition_exit_token(raw_event_name, &skill_base);
         let event_prefix = if skill_base.is_empty() {
             display_name(source_node)
         } else {
             skill_base
         };
-        let event_display_name = format!(
-            "{}.{}",
-            event_prefix,
-            if event_suffix.is_empty() {
-                normalized_handle.as_str()
-            } else {
-                event_suffix.as_str()
-            }
-        );
+        let event_display_name = if is_imported_handle {
+            // The descriptor is already qualified (e.g. Talk.*). Prefixing
+            // it with the imported container's label would invent an event.
+            // If import lost the descriptor, show a diagnostic-friendly
+            // placeholder instead of an internal routing identifier.
+            display_handle.to_string()
+        } else {
+            format!(
+                "{}.{}",
+                event_prefix,
+                if event_suffix.is_empty() {
+                    display_handle
+                } else {
+                    event_suffix.as_str()
+                }
+            )
+        };
 
         self.result.push(ContainerOutgoingTransitionDto {
             edge_id,
             source_node_id: source_id.to_string(),
             source_display_name: display_name(source_node),
-            event_id: normalized_handle,
+            event_id: display_handle.to_string(),
             event_display_name,
             target_node_id: target_id.to_string(),
             target_display_name: display_name(target_node),
@@ -264,12 +309,36 @@ pub(crate) fn analyze_container_outgoing_transitions(
         let source_id = logical_source(edge);
         let source_handle = logical_source_handle(edge);
         let target_id = logical_target(edge);
+        // Some older imports attached the original event only to the
+        // boundary port, not to the edge. Recover it from that port before
+        // presenting an internal `imported-skill-node-*` handle as an event.
+        let fallback_raw_event = if is_internal_event_descriptor(&source_handle)
+            && real_event_descriptor(&edge.boundary_imported_raw_event).is_none()
+        {
+            nodes_by_id
+                .get(edge.source.as_str())
+                .and_then(|anchor| {
+                    anchor
+                        .events
+                        .iter()
+                        .find(|event| event.id == edge.source_handle)
+                })
+                .and_then(|event| {
+                    real_event_descriptor(&event.raw_event)
+                        .or_else(|| real_event_descriptor(&event.name))
+                })
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        let raw_event = real_event_descriptor(&edge.boundary_imported_raw_event)
+            .unwrap_or(fallback_raw_event);
         collector.append(
             edge.id.clone(),
             &source_id,
             &source_handle,
             &target_id,
-            &edge.boundary_imported_raw_event,
+            raw_event,
             false,
         );
     }
@@ -451,4 +520,100 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].edge_id, "semantic");
     }
+
+    #[test]
+    fn imported_boundary_handle_uses_original_scxml_event_in_panel() {
+        let request = TransitionAnalysisRequestDto {
+            selected_container_id: Some("compound".into()),
+            nodes: vec![
+                node("compound", "compound", None),
+                node("outside", "custom", None),
+            ],
+            edges: vec![TransitionEdgeDto {
+                id: "imported-edge".into(),
+                source: "compound".into(),
+                target: "outside".into(),
+                source_handle: "imported-skill-node-123-Talk.*".into(),
+                boundary_imported_raw_event: "Talk.*".into(),
+                ..Default::default()
+            }],
+        };
+        let result = analyze_container_outgoing_transitions(&request);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].event_id, "Talk.*");
+        assert_eq!(result[0].event_display_name, "Talk.*");
+    }
+
+    #[test]
+    fn imported_boundary_handle_recovers_event_from_boundary_port() {
+        let mut compound = node("compound", "compound", None);
+        compound.events = vec![TransitionEventDto {
+            id: "imported-skill-node-123-Talk.*".into(),
+            raw_event: "Talk.*".into(),
+            target: "outside".into(),
+            ..Default::default()
+        }];
+        let request = TransitionAnalysisRequestDto {
+            selected_container_id: Some("compound".into()),
+            nodes: vec![compound, node("outside", "custom", None)],
+            edges: vec![TransitionEdgeDto {
+                id: "imported-edge".into(),
+                source: "compound".into(),
+                target: "outside".into(),
+                source_handle: "imported-skill-node-123-Talk.*".into(),
+                ..Default::default()
+            }],
+        };
+        let result = analyze_container_outgoing_transitions(&request);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].event_id, "Talk.*");
+        assert_eq!(result[0].event_display_name, "Talk.*");
+    }
+
+
+    #[test]
+    fn generated_raw_event_does_not_override_valid_boundary_port_descriptor() {
+        let mut compound = node("compound", "compound", None);
+        compound.events = vec![TransitionEventDto {
+            id: "imported-skill-node-123-Talk.*".into(),
+            raw_event: "Talk.*".into(),
+            target: "outside".into(),
+            ..Default::default()
+        }];
+        let request = TransitionAnalysisRequestDto {
+            selected_container_id: Some("compound".into()),
+            nodes: vec![compound, node("outside", "custom", None)],
+            edges: vec![TransitionEdgeDto {
+                id: "legacy".into(),
+                source: "compound".into(),
+                target: "outside".into(),
+                source_handle: "imported-skill-node-123-Talk.*".into(),
+                boundary_imported_raw_event: "imported-skill-node-123-Talk.*".into(),
+                ..Default::default()
+            }],
+        };
+        let result = analyze_container_outgoing_transitions(&request);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].event_display_name, "Talk.*");
+    }
+
+    #[test]
+    fn unresolved_imported_handle_never_leaks_into_transition_panel() {
+        let request = TransitionAnalysisRequestDto {
+            selected_container_id: Some("compound".into()),
+            nodes: vec![node("compound", "compound", None), node("outside", "custom", None)],
+            edges: vec![TransitionEdgeDto {
+                id: "imported-edge".into(),
+                source: "compound".into(),
+                target: "outside".into(),
+                source_handle: "imported-skill-node-123-Talk.*".into(),
+                ..Default::default()
+            }],
+        };
+        let result = analyze_container_outgoing_transitions(&request);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].event_id, "Unresolved imported event");
+        assert_eq!(result[0].event_display_name, "Unresolved imported event");
+    }
+
 }

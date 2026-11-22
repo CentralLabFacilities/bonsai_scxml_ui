@@ -5,7 +5,11 @@ import { parseScxmlWorkflow } from "../tauri-client.js";
 import { workflowDtoToScxmlDocument } from "./scxmlRustDocument.js";
 import { getLayoutedElements } from "./layoutUtils";
 import { parseStateAssignments } from "./stateActions.js";
-import { getTransitionExitToken } from "./transitionEvents.js";
+import {
+  getTransitionExitToken,
+  isSuspiciousTransitionEvent,
+  traceTransitionEvent,
+} from "./transitionEvents.js";
 import { normalizeSlotPath, createEditorNodeIndex } from "./editorGraph.js";
 import { findContainerEventSources } from "./parallelTransitionSources.js";
 import {
@@ -187,6 +191,22 @@ const materializeImportedBoundaryTransitions = (allNodes, sourceEdges, handlersB
     const logicalSourceNode = primaryBoundarySource?.logicalSourceNode || sourceNode;
     const logicalHandle = String(primaryBoundarySource?.logicalHandle || edge.sourceHandle || edge.label || "success");
     const importedRawEvent = String(primaryBoundarySource?.rawEvent || edge.sourceHandle || edge.label || "").trim();
+    traceTransitionEvent("SCXML import / boundary source", {
+      edgeId: edge.id,
+      containerId: sourceNode.id,
+      containerType: sourceNode.type,
+      sourceHandle: edge.sourceHandle,
+      sourceEvent: (sourceNode.data?.events || []).find((event) => event.id === edge.sourceHandle)?.rawEvent || "",
+      logicalSourceId: logicalSourceNode.id,
+      logicalHandle,
+      importedRawEvent,
+      matchedSources: boundarySources.map((entry) => ({
+        sourceId: entry.logicalSourceNode.id,
+        handle: entry.logicalHandle,
+        rawEvent: entry.rawEvent,
+      })),
+    }, isSuspiciousTransitionEvent(importedRawEvent) ||
+      isSuspiciousTransitionEvent(primaryBoundarySource?.rawEvent));
 
     const primarySteps = getImportedExitedBoundaries(logicalSourceNode, targetNode, allNodes);
 
@@ -237,8 +257,8 @@ const materializeImportedBoundaryTransitions = (allNodes, sourceEdges, handlersB
             sourceHandle: pathSourceHandle,
             targetHandle: `target-${exitId}`,
             type: "smoothstep",
-            selectable: false,
-            focusable: false,
+            selectable: true,
+            focusable: true,
             style: {
               strokeDasharray: "4 4",
               stroke: "#0284c7",
@@ -246,6 +266,7 @@ const materializeImportedBoundaryTransitions = (allNodes, sourceEdges, handlersB
             },
             data: {
               boundaryInternalEdge: true,
+              boundarySemanticEdgeId: edge.id,
               boundaryKind: step.kind,
               boundaryExitId: exitId,
               boundaryOriginalSource: source.id,
@@ -293,8 +314,8 @@ const materializeImportedBoundaryTransitions = (allNodes, sourceEdges, handlersB
           sourceHandle,
           targetHandle: `target-${exitId}`,
           type: "smoothstep",
-          selectable: false,
-          focusable: false,
+          selectable: true,
+          focusable: true,
           style: {
             strokeDasharray: "4 4",
             stroke: "#0284c7",
@@ -302,6 +323,7 @@ const materializeImportedBoundaryTransitions = (allNodes, sourceEdges, handlersB
           },
           data: {
             boundaryInternalEdge: true,
+            boundarySemanticEdgeId: edge.id,
             boundaryKind: sourceNode.type === "compound" ? "compound" : "parallel",
             boundaryExitId: exitId,
             boundaryOriginalSource: source.id,

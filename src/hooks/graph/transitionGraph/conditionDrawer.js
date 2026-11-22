@@ -1,4 +1,10 @@
-import { isValidScxmlEventDescriptor } from "../../../utils/transitionEventValidation.js";
+import { isEditorInternalEvent, isValidScxmlEventDescriptor } from "../../../utils/transitionEventValidation.js";
+import {
+  getTransitionEventDisplayName,
+  getTransitionNodeDisplayName,
+  isSuspiciousTransitionEvent,
+  traceTransitionEvent,
+} from "../../../utils/transitionEvents.js";
 import { isNodeInsideContainer } from "../../../utils/editorGeometry";
 import { getTransitionScope } from "../../../utils/transitionScopes";
 import { getSharedContainerExitsForSkill } from "../../../utils/transitionDrawerLiveSync.js";
@@ -31,7 +37,7 @@ const toTargetOption = (node) => {
       ? fullSkillName.split("#").pop()
       : "";
   const skillName = node.data?.label || fullSkillName.split(".").pop()?.split("#")[0] || node.id;
-  const displayName = stateName && stateName !== skillName ? `${skillName}#${stateName.replace(/^#/, "")}` : skillName;
+  const displayName = getTransitionNodeDisplayName(node);
 
   return {
     id: node.id,
@@ -93,12 +99,17 @@ const buildContainerDrawerData = ({ sourceNode, currentEdges, nodes, options }) 
           return node.id;
         });
 
-      const sourceDisplayName = transition.sourceDisplayName || logicalSourceNode.data?.label || logicalSourceNode.id;
-      const eventDisplayName = String(
-        existingEdge?.data?.boundaryImportedRawEvent ||
-          transition.eventDisplayName ||
-          `${sourceDisplayName}.${eventId}`,
+      const sourceDisplayName = getTransitionNodeDisplayName(
+        logicalSourceNode, transition.sourceDisplayName || logicalSourceNode.id,
       );
+      // The target ID remains semantic; only its visible name is resolved.
+      const targetNode = nodeById.get(transition.targetNodeId);
+      const targetDisplayName = getTransitionNodeDisplayName(
+        targetNode, transition.targetDisplayName || transition.targetNodeId || "",
+      );
+      const eventDisplayName = existingEdge
+        ? getTransitionEventDisplayName(existingEdge, nodeById, logicalSourceNode.id, eventId)
+        : String(transition.eventDisplayName || `${sourceDisplayName}.${eventId}`);
 
       return {
         transitionId: transition.edgeId || `container-transition-${sourceNode.id}-${index}`,
@@ -109,7 +120,7 @@ const buildContainerDrawerData = ({ sourceNode, currentEdges, nodes, options }) 
         eventDisplayName,
         target: transition.targetNodeId || "",
         originalTarget: transition.targetNodeId || "",
-        targetLabel: transition.targetDisplayName || transition.targetNodeId || "",
+        targetLabel: targetDisplayName,
         cond: existingEdge?.data?.cond || matchingEvent?.cond || "",
         assignments: getStoredTransitionAssignments(existingEdge?.data, matchingEvent),
         availableTargetIds,
@@ -120,10 +131,21 @@ const buildContainerDrawerData = ({ sourceNode, currentEdges, nodes, options }) 
   const initialTransition =
     transitions.find((transition) => options?.edgeId && transition.edgeId === options.edgeId) || transitions[0] || null;
 
+  transitions.forEach((transition) => traceTransitionEvent("Transition window / container member", {
+    containerId: sourceNode.id,
+    containerType: sourceNode.type,
+    edgeId: transition.edgeId,
+    sourceId: transition.sourceNodeId,
+    event: transition.event,
+    displayEvent: transition.eventDisplayName,
+    targetId: transition.target,
+    importedRawEvent: currentEdges.find((edge) => edge.id === transition.edgeId)?.data?.boundaryImportedRawEvent || "",
+  }, isSuspiciousTransitionEvent(transition.event) || isSuspiciousTransitionEvent(transition.eventDisplayName)));
+
   return {
     isOpen: true,
     sourceNodeId: sourceNode.id,
-    sourceNodeName: sourceNode.data?.label || sourceNode.data?.fullSkillName || sourceNode.id,
+    sourceNodeName: getTransitionNodeDisplayName(sourceNode),
     sourceEventName: "",
     initialTargetId: initialTransition?.target || "",
     initialTransitionId: initialTransition?.transitionId || null,
@@ -136,8 +158,9 @@ const buildContainerDrawerData = ({ sourceNode, currentEdges, nodes, options }) 
             .map((id) => ({ id, description: "" }))
         : [],
     availableTargets: [...availableTargetMap.values()],
-    targetOnlyMode: true,
-    containerEventMode: sourceNode.type === "parallel",
+    targetOnlyMode: !options?.groupMemberMode,
+    groupMemberMode: Boolean(options?.groupMemberMode),
+    containerEventMode: sourceNode.type === "parallel" && !options?.groupMemberMode,
     containerNodeId: sourceNode.id,
     defaultScope: { id: sourceNode.id, label: sourceNode.data?.label || sourceNode.id, depth: 0 },
   };
@@ -157,7 +180,7 @@ export const buildConditionDrawerData = ({
 
   const currentEdges = customEdges || edges;
 
-  if (options?.containerMode && (sourceNode.type === "compound" || sourceNode.type === "parallel")) {
+  if (options?.containerMode && ["compound", "parallel", "parallelLane"].includes(sourceNode.type)) {
     return buildContainerDrawerData({
       sourceNode,
       currentEdges,
@@ -173,7 +196,18 @@ export const buildConditionDrawerData = ({
       !edge.data?.parallelInternalEdge &&
       getLogicalEdgeSourceId(edge) === sourceId,
   );
-  const sourceEvents = [...(sourceNode.data.events || [])];
+  // Container/lane boundary handles are presentation anchors, not source
+  // transitions. Imported nested exits store these handles in data.events with
+  // a target, so the missing-edge fallback below used to invent extra
+  // transitions named `imported-skill-node-...` (edgeId: null). Only real
+  // user/SCXML events may contribute event-only fallback rows.
+  const sourceEvents = (sourceNode.data?.events || []).filter(
+    (event) =>
+      !event?.editorBoundarySynthetic &&
+      !event?.editorDirectParallelEvent &&
+      !(event?.sourceNodeId && event?.transitionHandleId) &&
+      !isEditorInternalEvent(event?.id),
+  );
   const baseStateName = String(sourceNode.data?.fullSkillName || sourceNode.data?.label || "")
     .split("#")[0]
     .split(".")
@@ -212,7 +246,7 @@ export const buildConditionDrawerData = ({
       edgeId: edge.id,
       event: getLogicalEdgeSourceHandle(edge) || matchingEvent?.id || "success",
       target: edge.target,
-      targetLabel: targetNode?.data?.label || matchingEvent?.targetLabel || edge.target,
+      targetLabel: getTransitionNodeDisplayName(targetNode, matchingEvent?.targetLabel || edge.target),
       cond: edge.data?.cond || matchingEvent?.cond || "",
       assignments: getStoredTransitionAssignments(edge.data, matchingEvent),
     };
@@ -249,7 +283,7 @@ export const buildConditionDrawerData = ({
         edgeId: null,
         event: event.id,
         target: event.target,
-        targetLabel: targetNode?.data?.label || event.target,
+        targetLabel: getTransitionNodeDisplayName(targetNode, event.target),
         cond: event.cond || "",
         assignments: getStoredTransitionAssignments(event),
       });
@@ -300,12 +334,28 @@ export const buildConditionDrawerData = ({
         .map((transition) => ({
           ...transition,
           sourceNodeId: sourceId,
-          sourceNodeName: sourceNode.data?.label || sourceNode.data?.fullSkillName || sourceId,
+          sourceNodeName: getTransitionNodeDisplayName(sourceNode),
           eventDisplayName: transition.event || sourceHandle || "success",
           originalTarget: transition.target || "",
           availableTargetIds,
         }))
     : transitions;
+
+  drawerTransitions.forEach((transition) => {
+    const edge = transition.edgeId ? currentEdges.find((candidate) => candidate.id === transition.edgeId) : null;
+    traceTransitionEvent("Transition window / individual member", {
+      sourceId,
+      sourceType: sourceNode.type,
+      requestedHandle: sourceHandle,
+      edgeId: transition.edgeId,
+      event: transition.event,
+      displayEvent: transition.eventDisplayName || transition.event,
+      targetId: transition.target,
+      edgeSourceHandle: edge?.sourceHandle || "",
+      boundaryOriginalSourceHandle: edge?.data?.boundaryOriginalSourceHandle || "",
+      importedRawEvent: edge?.data?.boundaryImportedRawEvent || "",
+    }, isSuspiciousTransitionEvent(transition.event) || isSuspiciousTransitionEvent(transition.eventDisplayName));
+  });
 
   const initialTransition =
     drawerTransitions.find((transition) => options?.edgeId && transition.edgeId === options.edgeId) ||
@@ -320,7 +370,7 @@ export const buildConditionDrawerData = ({
   return {
     isOpen: true,
     sourceNodeId: sourceId,
-    sourceNodeName: sourceNode.data?.label || sourceNode.data?.fullSkillName || sourceId,
+    sourceNodeName: getTransitionNodeDisplayName(sourceNode),
     sourceEventName: sourceHandle,
     initialTargetId: initialTargetId || initialTransition?.target || "",
     initialTransitionId: initialTransition?.transitionId || null,

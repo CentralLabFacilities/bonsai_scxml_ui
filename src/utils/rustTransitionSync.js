@@ -1,6 +1,7 @@
 import { getStoredTransitionAssignments } from "./editorScxml";
 import { getLogicalEdgeSourceHandle, getLogicalEdgeSourceId, getSemanticTransitionTarget } from "./transitionSemantics";
 import { serializeEditorConditionForScxml, serializeEditorAssignmentForScxml } from "./valueTypes";
+import { isSuspiciousTransitionEvent, traceTransitionEvent } from "./transitionEvents.js";
 
 const isSemanticTransitionEdge = (edge) =>
   !edge?.data?.boundaryInternalEdge &&
@@ -92,6 +93,14 @@ export const buildRustTransitionSyncPlan = ({ nodes = [], edges = [], sourceStat
 
     const exitToken = String(getLogicalEdgeSourceHandle(edge) || "success").trim() || "success";
     const importedRawEvent = String(edge?.data?.boundaryImportedRawEvent || "").trim();
+    traceTransitionEvent("Rust sync / outgoing event", {
+      edgeId: edge.id,
+      sourceId: logicalSourceId,
+      sourceHandle: exitToken,
+      importedRawEvent,
+      event: importedRawEvent || exitToken,
+      targetId: targetStateId,
+    }, isSuspiciousTransitionEvent(importedRawEvent || exitToken));
 
     transitions.push({
       id: String(edge.id || ""),

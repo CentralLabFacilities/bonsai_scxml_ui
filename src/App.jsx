@@ -17,7 +17,18 @@ import { FeedbackProvider, useFeedback } from "./components/ui/index.js";
 import { isTauri, initApiProxy } from "./tauri-client.js";
 import { getParallelLaneSummaries } from "./utils/containerState.js";
 import { collectDescendantGlobals, getStoredTransitionAssignments } from "./utils/editorScxml";
-import { getLogicalEdgeSourceHandle, getLogicalEdgeSourceId } from "./utils/transitionSemantics";
+import {
+  buildSemanticTransitionEdge,
+  canTargetVisualNode,
+  getLogicalEdgeSourceHandle,
+  getLogicalEdgeSourceId,
+} from "./utils/transitionSemantics";
+import { rebuildBoundaryTransitions } from "./utils/boundaryTransitions.js";
+import { cleanEventsForDeletedTransitions } from "./utils/transitionDeletion.js";
+import { getContainerTransitionMemberPath, isBoundaryTransitionFragment } from "./utils/transitionVisualOwnership.js";
+import { getTransitionEventDisplayName, getTransitionNodeDisplayName } from "./utils/transitionEvents.js";
+import { isNodeInsideContainer } from "./utils/editorGeometry.js";
+import { isValidScxmlEventDescriptor } from "./utils/transitionEventValidation.js";
 import { getSharedContainerExitsForSkill } from "./utils/transitionDrawerLiveSync.js";
 import { useEditorHistory } from "./hooks/document/useEditorHistory";
 import { useNodeInteraction } from "./hooks/interaction/useNodeInteraction";
@@ -102,6 +113,14 @@ function AppContent() {
   // Container resizing updates frame geometry continuously but defers
   // expensive transition routing until the completed layout is committed.
   const [resizingContainerId, setResizingContainerId] = useState(null);
+  const [transitionGroupRequest, setTransitionGroupRequest] = useState(null);
+  const [selectedTransitionGroupRequest, setSelectedTransitionGroupRequest] = useState(null);
+  const clearTransitionGroupSelection = useCallback(() => setSelectedTransitionGroupRequest(null), []);
+  const groupDialogSequenceRef = useRef(0);
+  const openTransitionGroup = useCallback((request) => {
+    if (!request?.contextId) return;
+    setTransitionGroupRequest({ ...request, sequence: ++groupDialogSequenceRef.current });
+  }, []);
   const onContainerResizeStart = useCallback((id) => setResizingContainerId(id), []);
 
   const liveRunRef = useRef(null);
@@ -694,7 +713,48 @@ function AppContent() {
     cancelFlowConnection,
     onSlotConnectionError: (message) => notify({ tone: "danger", title: "Slot connection", message }),
     setNodeAsInitial,
+    onOpenTransitionGroup: openTransitionGroup,
   });
+
+  // A grouped edge is a visual projection. Open the existing Transition
+  // window with its real per-source SCXML members; it must never edit a
+  // synthetic group event, condition or assignment.
+  const openGroupedTransitionEditor = useCallback((group) => {
+    const byId = new Map(edges.map((edge) => [edge.id, edge]));
+    // A legacy combined SCXML record has one condition/assignment payload for
+    // several logical sources. Editing it as though each source were independent
+    // would inadvertently alter the other members. Require normalization first.
+    if ((group.memberEdgeIds || []).some((id) =>
+      (byId.get(id)?.data?.boundaryOriginalSources || []).length > 1,
+    )) {
+      notify({
+        tone: "warning",
+        title: "Shared imported transition",
+        message: "This legacy multi-source transition needs normalization before individual conditions or assignments can be edited.",
+      });
+      return;
+    }
+    const members = (group.memberEdgeIds || []).flatMap((edgeId) => {
+      const edge = byId.get(edgeId);
+      if (!edge) return [];
+      const sources = Array.isArray(edge.data?.boundaryOriginalSources) && edge.data.boundaryOriginalSources.length
+        ? edge.data.boundaryOriginalSources
+        : [{ sourceId: getLogicalEdgeSourceId(edge), sourceHandle: getLogicalEdgeSourceHandle(edge) }];
+      return sources.map((source) => ({
+        edgeId: edge.id,
+        sourceNodeId: source.sourceId,
+        eventId: source.sourceHandle,
+        targetNodeId: edge.target,
+      }));
+    });
+    if (!members.length) return;
+    openConditionDrawer(group.contextId, "", group.targetId, null, {
+      containerMode: true,
+      groupMemberMode: true,
+      containerTransitions: members,
+      edgeId: members[0].edgeId,
+    });
+  }, [edges, openConditionDrawer, notify]);
 
   const {
     handleEdgeClick,
@@ -713,6 +773,9 @@ function AppContent() {
     selectSlotEdge,
     selectTransitionEdge,
     onTransitionEdgeDoubleClick: onEdgeDoubleClick,
+    onEditTransitionGroup: openGroupedTransitionEditor,
+    onSelectTransitionGroup: setSelectedTransitionGroupRequest,
+    onClearTransitionGroup: clearTransitionGroupSelection,
     setSelectedNodeId,
     setRightPanelTab,
     setActiveTab,
@@ -969,6 +1032,7 @@ function AppContent() {
     // Canvas event-row double clicks open the transition editor directly;
     // the separate inspector-focus callback remains available elsewhere.
     handleOpenTransition: openConditionDrawer,
+    onOpenTransitionGroup: openTransitionGroup,
     handleOpenSubMachine,
     handleToggleContainerCollapse: toggleContainerCollapse,
     onContainerResizeStart,
@@ -1029,6 +1093,18 @@ function AppContent() {
 
   // Keep the open transition inspector in sync with the selected skill.
   // Edge-driven opening can change the drawer without changing the selection.
+  // A group is a document-local visual selection. Never carry it to a
+  // different tab or reuse member IDs after a reload.
+  const groupSelectionDocumentRef = useRef(`${activeTabId}:${activeWorkflowTab?.documentGeneration ?? 0}`);
+  useEffect(() => {
+    const key = `${activeTabId}:${activeWorkflowTab?.documentGeneration ?? 0}`;
+    if (groupSelectionDocumentRef.current !== key) {
+      groupSelectionDocumentRef.current = key;
+      setSelectedTransitionGroupRequest(null);
+      setTransitionGroupRequest(null);
+    }
+  }, [activeTabId, activeWorkflowTab?.documentGeneration]);
+
   const previousTransitionSelectionRef = useRef(selectedNodeId);
   useEffect(() => {
     const previous = previousTransitionSelectionRef.current;
@@ -1366,6 +1442,7 @@ function AppContent() {
     updateNodeInternals,
     syncRemovedStates: rustWorkflowDocument.syncRemovedStates,
     syncTransitionSources: rustWorkflowDocument.syncTransitionSources,
+    onOpenTransitionGroup: openTransitionGroup,
   });
 
   const { handleContextMenuOpen, handleSelectAction } = useEditorContextMenu({
@@ -1727,15 +1804,32 @@ function AppContent() {
         (source?.data?.events || []).find(
           (event) => event.id === transition.eventId && event.target === transition.targetNodeId,
         );
+      const target = nodeById.get(transition.targetNodeId);
       return {
         ...transition,
+        // Prefer authoritative full SCXML names over canvas labels for all
+        // source/target cards, including nested container analysis rows.
+        sourceLabel: source
+          ? getTransitionNodeDisplayName(source)
+          : String(transition.sourceLabel || transition.sourceDisplayName || transition.sourceNodeId),
+        targetLabel: target
+          ? getTransitionNodeDisplayName(target)
+          : String(transition.targetLabel || transition.targetDisplayName || transition.targetNodeId),
+        // The Rust analysis resolves the real source skill. Its parent chain
+        // is presentation context only: lane/compound names are headings,
+        // never substitutes for the semantic SCXML source.
+        sourceHandle: edge ? getLogicalEdgeSourceHandle(edge) : transition.eventId,
+        sourceType: source?.type,
+        path: selectedRawNode?.id
+          ? getContainerTransitionMemberPath(transition.sourceNodeId, selectedRawNode.id, nodeById)
+          : [],
         cond: edge?.data?.cond || matchingEvent?.cond || "",
         assignments: getStoredTransitionAssignments(edge?.data).length
           ? getStoredTransitionAssignments(edge?.data)
           : getStoredTransitionAssignments(matchingEvent),
       };
     });
-  }, [selectedContainerOutgoingTransitions, edges, nodes]);
+  }, [selectedContainerOutgoingTransitions, edges, nodes, selectedRawNode?.id]);
 
   const detailsCallbacks = useEditorDetailsCallbacks({
     onNavigateCloneSource: handleNavigateCloneSource,
@@ -2040,6 +2134,263 @@ function AppContent() {
     globalDataModel,
   ]);
 
+  // The selected SCXML edge is already canonical editor state. Its Details
+  // projection is derived, so clicking a normal/boundary transition never
+  // requires a second independent inspector selection store.
+  const selectedIndividualTransitionView = useMemo(() => {
+    const edge = edges.find((candidate) =>
+      candidate.selected && !isBoundaryTransitionFragment(candidate) &&
+      !candidate.data?.compoundInitialEdge && !candidate.data?.parallelEntryEdge &&
+      !candidate.data?.editorVisualProjection,
+    );
+    if (!edge) return null;
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    const sourceId = getLogicalEdgeSourceId(edge);
+    const sourceHandle = getLogicalEdgeSourceHandle(edge);
+    const source = byId.get(sourceId);
+    const target = byId.get(edge.target);
+    return {
+      edgeId: edge.id,
+      sourceId,
+      sourceHandle,
+      sourceType: source?.type,
+      sourceLabel: getTransitionNodeDisplayName(source, sourceId || "Unknown skill"),
+      targetId: edge.target,
+      targetLabel: getTransitionNodeDisplayName(target, edge.target),
+      event: getTransitionEventDisplayName(edge, byId, sourceId, sourceHandle),
+      condition: String(edge.data?.cond || "").trim(),
+      assignments: getStoredTransitionAssignments(edge.data),
+    };
+  }, [edges, nodes]);
+
+  const handleIndividualTransitionInspect = useCallback((_member, focusSection = null) => {
+    const member = selectedIndividualTransitionView;
+    if (!member) return;
+    openConditionDrawer(member.sourceId, member.sourceHandle, member.targetId, null, {
+      edgeId: member.edgeId,
+      ...(focusSection ? { focusSection } : {}),
+    });
+  }, [selectedIndividualTransitionView, openConditionDrawer]);
+
+  // Container groups are a view of the semantic edge list, not another
+  // mutable transition store. Refresh their members from the current graph
+  // whenever a different tab or a Rust patch changes the document.
+  const transitionGroupView = useMemo(() => {
+    const request = transitionGroupRequest || selectedTransitionGroupRequest;
+    if (!request) return null;
+    const nodeById = new Map(nodes.map((node) => [node.id, node]));
+    const context = nodeById.get(request.contextId);
+    if (!context) return null;
+    const nameOf = (node) => getTransitionNodeDisplayName(node);
+    const targets = nodes
+      .filter((node) => ["custom", "submachine", "compound", "parallel"].includes(node.type))
+      .filter((node) => !(node.data?.isSkillClone || node.data?.isStateClone))
+      .map((node) => ({ id: node.id, label: nameOf(node) }));
+    const targetLabel = targets.find((target) => target.id === request.targetId)?.label || request.targetId || "";
+    const dialogKey = String(request.sequence);
+    if (request.kind === "create") {
+      const sources = nodes
+        .filter((node) => ["custom", "submachine"].includes(node.type))
+        .filter((node) => !node.data?.isSkillClone && !node.data?.isStateClone)
+        .filter((node) => isNodeInsideContainer(node, context.id, nodes))
+        .map((node) => ({
+          id: node.id,
+          sourceId: node.id,
+          sourceLabel: nameOf(node),
+          path: getContainerTransitionMemberPath(node.id, context.id, nodeById),
+          // Sourced sub-SMs expose their Nop/send interface as leaf events;
+          // we never browse/edit their internal source file here.
+          events: (node.data?.events || [])
+            .filter((event) => !event?.editorBoundarySynthetic && !event?.sourceNodeId)
+            .map((event) => String(event?.id || "").trim())
+            .filter(Boolean),
+        }))
+        .filter((node) => nodeById.get(node.id)?.type !== "submachine" || node.events.length > 0);
+      return { ...request, dialogKey, contextLabel: nameOf(context), targetLabel, targets, sources, members: [] };
+    }
+
+    const requestedIds = new Set((request.memberEdgeIds || []).map(String));
+    const members = edges
+      .filter((edge) => requestedIds.has(String(edge.id)))
+      .flatMap((edge) => {
+        const sources = Array.isArray(edge.data?.boundaryOriginalSources) && edge.data.boundaryOriginalSources.length
+          ? edge.data.boundaryOriginalSources
+          : [{ sourceId: getLogicalEdgeSourceId(edge), sourceHandle: getLogicalEdgeSourceHandle(edge) }];
+        return sources.map((source) => {
+          const sourceId = String(source.sourceId || "");
+          const sourceHandle = String(source.sourceHandle || "");
+          const actualSource = nodeById.get(sourceId);
+          return {
+            id: `${edge.id}::${sourceId}::${sourceHandle}`,
+            edgeId: edge.id,
+            sourceId,
+            sourceLabel: nameOf(actualSource),
+            sourceType: actualSource?.type,
+            sourceHandle,
+            // An imported boundary uses an editor-generated routing handle
+            // such as `imported-skill-node-...`. Resolve the source event
+            // descriptor instead of displaying that handle in the inspector.
+            event: getTransitionEventDisplayName(edge, nodeById, sourceId, sourceHandle, {
+              preferSource: sources.length > 1,
+            }),
+            targetId: edge.target,
+            targetLabel: nameOf(nodeById.get(edge.target)),
+            condition: String(edge.data?.cond || "").trim(),
+            assignments: getStoredTransitionAssignments(edge.data),
+            assignmentCount: getStoredTransitionAssignments(edge.data).length,
+            // A selected group belongs to its compound/lane context. Show
+            // that context as a section, not as a fabricated source skill.
+            path: [
+              { id: context.id, label: nameOf(context), type: context.type },
+              ...getContainerTransitionMemberPath(sourceId, context.id, nodeById),
+            ],
+          };
+        });
+      });
+    return { ...request, dialogKey, contextLabel: nameOf(context), targetLabel, targets, sources: [], members };
+  }, [transitionGroupRequest, selectedTransitionGroupRequest, nodes, edges]);
+
+  const handleTransitionGroupAction = useCallback(async ({ kind, ids = [], targetId, events = {} }) => {
+    if (!transitionGroupView || ids.length === 0) return;
+    const selected = new Set(ids);
+    const target = nodes.find((node) => node.id === targetId);
+    if (kind !== "remove" && !target) throw new Error("Choose a valid transition target.");
+    const initialDocument = getActiveDocumentIdentity?.();
+    if (kind === "create") {
+      const chosen = transitionGroupView.sources.filter((source) => selected.has(source.id));
+      const created = chosen.map((source) => {
+        const skill = nodes.find((node) => node.id === source.sourceId);
+        if (!skill || !canTargetVisualNode(skill, target, nodes)) {
+          throw new Error(`Cannot create a transition from ${source.sourceLabel} to this target.`);
+        }
+        const eventName = String(events[source.id] || "").trim();
+        if (!isValidScxmlEventDescriptor(eventName)) {
+          throw new Error(`${source.sourceLabel} needs a valid SCXML event descriptor.`);
+        }
+        if (skill.type === "submachine" && !(skill.data?.events || []).some((event) => event.id === eventName)) {
+          throw new Error(`${source.sourceLabel} does not expose the event '${eventName}'.`);
+        }
+        return buildSemanticTransitionEdge({ sourceNode: skill, eventId: eventName, targetNode: target });
+      });
+      // Preserve canonical per-source ordering: new semantic edges append.
+      const normalized = rebuildBoundaryTransitions(nodes, [...edges, ...created]);
+      updateGraph({ nodes: normalized.nodes, edges: normalized.edges });
+      setTransitionGroupRequest(null);
+      void rustWorkflowDocument.syncTransitionSources(chosen.map((source) => source.sourceId), {
+        preserveContainerOrder: true,
+      });
+      return;
+    }
+
+    const chosen = transitionGroupView.members.filter((member) => selected.has(member.id));
+    const chosenIds = new Set(chosen.map((member) => member.edgeId));
+    const oldById = new Map(edges.map((edge) => [edge.id, edge]));
+    const nodeById = new Map(nodes.map((node) => [node.id, node]));
+    for (const member of chosen) {
+      const edge = oldById.get(member.edgeId);
+      if (!edge) throw new Error(`Transition '${member.edgeId}' is no longer available.`);
+      if (kind === "redirect" && !canTargetVisualNode(nodeById.get(member.sourceId), target, nodes)) {
+        throw new Error(`${member.sourceLabel} cannot transition to the selected target in this scope.`);
+      }
+    }
+    // A legacy multi-source record can be split by Rust, but the old JS
+    // projection cannot yet preserve the newly generated member IDs. Do not
+    // risk overwriting a surviving route during that compatibility migration.
+    for (const edgeId of chosenIds) {
+      const edge = oldById.get(edgeId);
+      const oldSources = edge?.data?.boundaryOriginalSources || [];
+      if (oldSources.length > 1 && chosen.filter((member) => member.edgeId === edgeId).length !== oldSources.length) {
+        throw new Error("This imported shared transition must first be normalized before editing only some of its sources.");
+      }
+    }
+
+    const members = chosen.map((member) => ({
+      transitionId: member.edgeId,
+      sourceStateId: member.sourceId,
+      sourceHandle: member.sourceHandle || undefined,
+    }));
+    const command = kind === "remove"
+      ? { type: "removeTransitionMembers", members }
+      : { type: "redirectTransitionMembers", members, targetStateId: target.id };
+    // Let Rust validate the *whole* selected operation before modifying the
+    // local editor graph. In particular, it rejects indistinguishable events
+    // that cannot be independently dispatched by SCXML.
+    const result = await rustWorkflowDocument.applyWorkflowCommandStrict(command);
+    if (IS_DESKTOP && !result) throw new Error("The workflow changed before the edit could be committed.");
+    // Identity is a stable object for the current tab activation; never apply
+    // a delayed Rust result into a different document after tab navigation.
+    if (initialDocument && getActiveDocumentIdentity?.() !== initialDocument) return;
+
+    const removedEdges = edges.filter((edge) => chosenIds.has(edge.id));
+    // The current visual group retains its edited route if any member
+    // survives. Newly redirected members start with automatic routing; an
+    // existing destination group can retain its own independent route.
+    const groupedIds = new Set(transitionGroupView.members.map((member) => member.edgeId));
+    const retainedGroup = edges.find((edge) => groupedIds.has(edge.id) && !chosenIds.has(edge.id));
+    const preservedControlPoints = edges.find(
+      (edge) => groupedIds.has(edge.id) && edge.data?.controlPoints?.length,
+    )?.data?.controlPoints;
+    const remainingEdges = edges.flatMap((edge) => {
+      if (!chosenIds.has(edge.id)) {
+        if (
+          edge.id === retainedGroup?.id &&
+          preservedControlPoints?.length &&
+          !edge.data?.controlPoints?.length
+        ) {
+          return [{ ...edge, data: { ...(edge.data || {}), controlPoints: preservedControlPoints } }];
+        }
+        return [edge];
+      }
+      if (kind === "remove") return [];
+      const data = {
+        ...(edge.data || {}),
+        editorTargetInstanceId: target.data?.editorInstanceId || "",
+        ...(target.id !== edge.target ? { controlPoints: [] } : {}),
+      };
+      for (const key of ["boundaryOriginalTarget", "compoundOriginalTarget", "parallelOriginalTarget"]) {
+        if (key in data) data[key] = target.id;
+      }
+      return [{ ...edge, target: target.id, data }];
+    });
+    const cleanNodes = cleanEventsForDeletedTransitions(nodes, removedEdges, remainingEdges, {
+      getSourceId: getLogicalEdgeSourceId,
+      getSourceHandle: getLogicalEdgeSourceHandle,
+    });
+    const normalized = rebuildBoundaryTransitions(cleanNodes, remainingEdges);
+    updateGraph({ nodes: normalized.nodes, edges: normalized.edges });
+    setTransitionGroupRequest(null);
+  }, [transitionGroupView, nodes, edges, updateGraph, rustWorkflowDocument, getActiveDocumentIdentity]);
+
+  // The selected group lives in inspector state, while its edge is a
+  // presentation-only projection. Publish its selected flag to React Flow so
+  // Delete acts on the selected group and opens the member-selection dialog.
+  const selectedCanvasTransitionEdges = useMemo(() => {
+    if (!selectedTransitionGroupRequest) return liveVisibleEdges;
+    return liveVisibleEdges.map((edge) => {
+      if (!edge.data?.editorGroupedTransition) return edge;
+      const selected = edge.data.editorGroupContextId === selectedTransitionGroupRequest.contextId &&
+        edge.data.editorGroupTargetId === selectedTransitionGroupRequest.targetId;
+      return edge.selected === selected ? edge : { ...edge, selected };
+    });
+  }, [liveVisibleEdges, selectedTransitionGroupRequest]);
+
+  const handleTransitionGroupInspect = useCallback((member, focusSection = null) => {
+    const edge = edges.find((candidate) => candidate.id === member.edgeId);
+    if ((edge?.data?.boundaryOriginalSources || []).length > 1) {
+      notify({ tone: "warning", title: "Shared imported transition",
+        message: "Normalize this legacy multi-source transition before editing one source independently." });
+      return;
+    }
+    setTransitionGroupRequest(null);
+    clearTransitionGroupSelection();
+    selectTransitionEdge(member.edgeId);
+    setRightPanelTab("details");
+    openConditionDrawer(member.sourceId, member.sourceHandle, member.targetId, null, {
+      edgeId: member.edgeId,
+      ...(focusSection ? { focusSection } : {}),
+    });
+  }, [edges, notify, clearTransitionGroupSelection, selectTransitionEdge, setRightPanelTab, openConditionDrawer]);
+
   return (
     <div className="container">
       <Header
@@ -2217,7 +2568,7 @@ function AppContent() {
               globalDataModel={globalDataModel}
               manualSlots={manualSlots}
               visibleNodes={canvasRuntimeNodes}
-              visibleEdges={liveVisibleEdges}
+              visibleEdges={selectedCanvasTransitionEdges}
               documentKey={`${activeTabId}:${activeWorkflowTab?.documentGeneration ?? 0}`}
               canvasPlacement={canvasPlacement}
               canvasPlacementReady={canvasReadyIdentity === canvasPlacement.identity}
@@ -2260,6 +2611,7 @@ function AppContent() {
               handleEdgeMouseEnter={handleEdgeMouseEnter}
               handleEdgeMouseLeave={handleEdgeMouseLeave}
               handleContextMenuOpen={handleContextMenuOpen}
+              onOpenTransitionGroup={openTransitionGroup}
               handleOpenSubMachine={handleOpenSubMachine}
               handleNodeDragStart={handleNodeDragStart}
               handleNodeDrag={handleNodeDrag}
@@ -2318,6 +2670,10 @@ function AppContent() {
             setRightPanelTab={setRightPanelTab}
             selection={{
               selectedNode,
+              transitionGroup: selectedTransitionGroupRequest ? transitionGroupView : null,
+              selectedTransition: selectedTransitionGroupRequest ? null : selectedIndividualTransitionView,
+              onInspectSelectedTransition: handleIndividualTransitionInspect,
+              onInspectGroupMember: handleTransitionGroupInspect,
               cloneSourceNode: selectedCloneSourceNode,
               cloneNodes: selectedNodeClones,
               containerOutgoingTransitions: selectedContainerTransitionDetails,
@@ -2457,6 +2813,12 @@ function AppContent() {
           },
         }}
         tabPathTooltip={tabPathTooltip}
+        transitionGroup={transitionGroupRequest && transitionGroupView ? {
+          ...transitionGroupView,
+          onClose: () => setTransitionGroupRequest(null),
+          onApply: handleTransitionGroupAction,
+          onInspect: handleTransitionGroupInspect,
+        } : null}
         condition={{
           drawer: drawerData,
           liveCandidateTransitions: liveDrawerData?.candidateTransitions,

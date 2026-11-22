@@ -13,6 +13,7 @@ import { measureEditorAsync, measureEditorTask } from "../../utils/editorPerf";
 import { slotDebug, summarizeProblems } from "../../utils/slotDebug";
 import { buildActiveSlotAncestryRequest, collectPeerSubMachineSlotAccesses, slotAncestryResponseToMap } from "../../utils/slotAnalysis";
 import { buildTransitionAnalysisRequest } from "../../utils/transitionAnalysisRequest";
+import { isSuspiciousTransitionEvent, traceTransitionEvent } from "../../utils/transitionEvents.js";
 import {
   analyzeEditorTransitions,
   isTauri,
@@ -269,11 +270,36 @@ export function useEditorAnalysis({
       };
     }
 
+    transitionAnalysisRequest.edges.forEach((edge) => {
+      if (!edge.boundaryOriginalSource && !edge.boundaryImportedRawEvent && !edge.sourceHandle?.includes("imported-")) return;
+      traceTransitionEvent("Rust analysis / request", {
+        containerId: transitionAnalysisRequest.selectedContainerId,
+        edgeId: edge.id,
+        sourceId: edge.source,
+        sourceHandle: edge.sourceHandle,
+        logicalSourceId: edge.boundaryOriginalSource,
+        logicalHandle: edge.boundaryOriginalSourceHandle,
+        rawEvent: edge.boundaryImportedRawEvent,
+      }, isSuspiciousTransitionEvent(edge.boundaryImportedRawEvent));
+    });
     measureEditorAsync("IPC analyze container transitions", () => analyzeEditorTransitions(transitionAnalysisRequest), {
       nodes: transitionAnalysisRequest.nodes.length,
       edges: transitionAnalysisRequest.edges.length,
     })
-      .then(commit)
+      .then((result) => {
+        (Array.isArray(result) ? result : []).forEach((transition) =>
+          traceTransitionEvent("Rust analysis / response", {
+            containerId: transitionAnalysisRequest.selectedContainerId,
+            edgeId: transition.edgeId,
+            sourceId: transition.sourceNodeId,
+            event: transition.eventId,
+            displayEvent: transition.eventDisplayName,
+            targetId: transition.targetNodeId,
+          }, isSuspiciousTransitionEvent(transition.eventId) ||
+            isSuspiciousTransitionEvent(transition.eventDisplayName)),
+        );
+        commit(result);
+      })
       .catch((error) => {
         console.error("Rust transition analysis failed:", error);
         // Avoid displaying stale or independently-derived semantics in

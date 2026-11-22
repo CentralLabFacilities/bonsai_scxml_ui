@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useState } from "react";
 import ProblemsPanel from "./ProblemsPanel.jsx";
 import RuntimeChangesPanel from "./RuntimeChangesPanel.jsx";
 import WorkflowPanel from "./WorkflowPanel.jsx";
+import TransitionHierarchy from "./TransitionHierarchy.jsx";
 
 const DetailsPanel = lazy(() => import("./DetailsPanel.jsx"));
 
@@ -45,6 +46,36 @@ function InspectorTab({ id, active, onClick, children }) {
   );
 }
 
+/** Both views render the same transition hierarchy and link to the same
+ * semantic editing workflow. The visual group/context is not a source skill. */
+function TransitionGroupDetails({ group, onInspectMember, onNavigateNode, onHoverNode }) {
+  return (
+    <section className="details-panel transition-group-inspector" aria-label="Grouped transition details">
+      <h3>Grouped transitions</h3>
+      <TransitionHierarchy
+        transitions={group.members}
+        onEdit={onInspectMember}
+        onNavigateNode={onNavigateNode}
+        onHoverNode={onHoverNode}
+      />
+    </section>
+  );
+}
+
+function IndividualTransitionDetails({ transition, onEdit, onNavigateNode, onHoverNode }) {
+  return (
+    <section className="details-panel transition-group-inspector" aria-label="Transition details">
+      <h3>Transition</h3>
+      <TransitionHierarchy
+        transitions={[transition]}
+        onEdit={onEdit}
+        onNavigateNode={onNavigateNode}
+        onHoverNode={onHoverNode}
+      />
+    </section>
+  );
+}
+
 export default function EditorInspectorPanel({
   rightPanelTab,
   setRightPanelTab,
@@ -57,7 +88,10 @@ export default function EditorInspectorPanel({
   const [newParamId, setNewParamId] = useState("");
   const [newParamExpr, setNewParamExpr] = useState("");
   const selectedNode = selection.selectedNode;
-  const inspectorTab = rightPanelTab === "details" && !selectedNode ? "datamodel" : rightPanelTab;
+  const selectedTransitionGroup = selection.transitionGroup;
+  const selectedTransition = selection.selectedTransition;
+  const inspectorTab = rightPanelTab === "details" && !selectedNode && !selectedTransitionGroup && !selectedTransition
+    ? "datamodel" : rightPanelTab;
   const addParameter = dataModel.onAddParameter;
   const setRuntimePanelOpen = runtime.setPanelOpen;
 
@@ -84,9 +118,9 @@ export default function EditorInspectorPanel({
           Data
         </InspectorTab>
 
-        {selectedNode && (
+        {(selectedNode || selectedTransitionGroup || selectedTransition) && (
           <InspectorTab id="details" active={inspectorTab === "details"} onClick={() => setRightPanelTab("details")}>
-            {selectedNode.type === "slot" ? "Slot Details" : "Skill Detail"}
+            {selectedTransitionGroup || selectedTransition ? "Transition Details" : selectedNode.type === "slot" ? "Slot Details" : "Skill Detail"}
           </InspectorTab>
         )}
 
@@ -137,6 +171,24 @@ export default function EditorInspectorPanel({
             validationStatus={problems.status}
             onProblemClick={problems.onClick}
             selectedNode={selectedNode}
+          />
+        )}
+
+        {inspectorTab === "details" && selectedTransitionGroup && (
+          <TransitionGroupDetails
+            group={selectedTransitionGroup}
+            onInspectMember={selection.onInspectGroupMember}
+            onNavigateNode={details.callbacks.onNavigateTransitionNode}
+            onHoverNode={details.callbacks.onHoverTransitionNode}
+          />
+        )}
+
+        {inspectorTab === "details" && !selectedTransitionGroup && selectedTransition && (
+          <IndividualTransitionDetails
+            transition={selectedTransition}
+            onEdit={selection.onInspectSelectedTransition}
+            onNavigateNode={details.callbacks.onNavigateTransitionNode}
+            onHoverNode={details.callbacks.onHoverTransitionNode}
           />
         )}
 

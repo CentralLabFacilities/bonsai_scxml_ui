@@ -178,6 +178,7 @@ export default function EditorCanvas({
   handleNodeDoubleClick,
   handlePaneClick,
   handleContextMenuOpen,
+  onOpenTransitionGroup,
   handleNodeDragStart,
   handleNodeDrag,
   handleNodeDragStop,
@@ -637,8 +638,21 @@ export default function EditorCanvas({
     [runtimeExpansionActive, handleNodesChange],
   );
   const handleFlowEdgeContextMenu = useCallback(
-    (event, edge) => handleContextMenuOpen(event, null, edge),
-    [handleContextMenuOpen],
+    (event, edge) => {
+      if (edge.data?.editorGroupedTransition) {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenTransitionGroup?.({
+          kind: "inspect",
+          contextId: edge.data.editorGroupContextId,
+          targetId: edge.data.editorGroupTargetId,
+          memberEdgeIds: edge.data.editorGroupMemberEdgeIds || [],
+        });
+        return;
+      }
+      handleContextMenuOpen(event, null, edge);
+    },
+    [handleContextMenuOpen, onOpenTransitionGroup],
   );
   const handleFlowNodeContextMenu = useCallback(
     (event, node) => handleContextMenuOpen(event, node),

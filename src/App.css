@@ -12356,6 +12356,16 @@ dialog.skill-paste-choice-overlay {
   width: 100%;
 }
 
+/* Grouped transition members are individual SCXML transitions; show the
+   authoritative source identity on its own row instead of truncating #id. */
+.transition-member-source-name {
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
 /* Compact transition order: event and target share a single row; badges only
    appear when the transition actually has a condition or assignments. */
 .transition-order-title-row {
@@ -12473,3 +12483,261 @@ dialog.skill-paste-choice-overlay {
 .react-flow__node.runtime-live-manual-ready-node.selected:not(.editor-node-problem) {
   box-shadow: var(--ui-state-selected-ring);
 }
+
+/* Container transition groups are presentation-only; semantic transitions live
+   in the workflow document. Keep the editor-level selection UI compact. */
+.container-create-transition-handle {
+  --connection-handle-color: #0f766e;
+  top: 27px !important;
+  right: -6px !important;
+  left: auto !important;
+  /* Creation affordance, not a real exit token: hide it at rest. */
+  opacity: 0;
+  pointer-events: none !important;
+  z-index: 8;
+}
+.compound-frame-node:hover > .container-create-transition-handle,
+.parallel-group-container:hover > .container-create-transition-handle,
+.parallel-lane-node:hover > .container-create-transition-handle,
+.react-flow__node.selected .container-create-transition-handle,
+.container-create-transition-handle:focus-visible {
+  opacity: 1;
+  pointer-events: auto !important;
+}
+.compound-frame-exit-label[role="button"] {
+  cursor: pointer;
+}
+.compound-frame-exit-label[role="button"]:focus-visible {
+  outline: 2px solid #0d9488;
+  outline-offset: 2px;
+}
+dialog.transition-group-dialog-overlay {
+  padding: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.transition-group-dialog {
+  box-sizing: border-box;
+  width: min(720px, calc(100vw - 36px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  background: #0f172a;
+  color: #f1f5f9;
+  border: 1px solid #475569;
+  border-radius: 12px;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, .55);
+}
+.transition-group-dialog p { margin: 0; }
+.transition-group-description { color: #cbd5e1; font-size: 12px; }
+.transition-group-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.transition-group-actions > span { margin-left: auto; font-size: 12px; color: #cbd5e1; }
+.transition-group-actions > button:not(.button) {
+  padding: 5px 9px;
+  border: 1px solid #64748b;
+  border-radius: 6px;
+  background: #1e293b;
+  color: inherit;
+  cursor: pointer;
+}
+.transition-group-source-list { flex: 1; min-height: 0; max-height: 46vh; overflow-y: auto; }
+.transition-group-source { border: 1px solid #334155; border-radius: 8px; margin-bottom: 8px; padding: 10px; }
+.transition-group-source-heading { display: flex; align-items: center; gap: 8px; padding-bottom: 7px; }
+.transition-group-member { display: flex; align-items: center; gap: 8px; border-top: 1px solid #334155; padding: 7px 0; }
+.transition-group-member-label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.transition-group-member-label span { min-width: 0; overflow-wrap: anywhere; }
+.transition-group-member-label small { display: block; color: #94a3b8; font-size: 11px; }
+.transition-group-member > input,
+.transition-group-target-picker select { padding: 6px; border: 1px solid #64748b; border-radius: 5px; background: #1e293b; color: #f8fafc; }
+.transition-group-member > input { flex: 0 1 230px; min-width: 120px; }
+.transition-group-member > button { border: 1px solid #64748b; background: transparent; border-radius: 5px; color: inherit; padding: 5px 9px; }
+.transition-group-target-picker { display: flex; gap: 12px; align-items: center; font-size: 13px; }
+.transition-group-target-picker select { flex: 1; min-width: 0; }
+.transition-group-footer { justify-content: flex-end; }
+.compound-frame-exit-label[role="button"] {
+  pointer-events: auto !important;
+}
+.transition-group-nested { border-left: 2px solid #475569; margin: 7px 0 7px 5px; padding-left: 10px; }
+.transition-group-nested-heading { display: flex; gap: 8px; align-items: center; padding: 6px 0; font-size: 13px; }
+.transition-group-nested-children { padding-left: 6px; }
+/* Source-local SCXML order, independent from success/error/fatal event sorting. */
+.event-order-indicator {
+  margin-left: auto;
+  padding: 1px 3px;
+  border-radius: 4px;
+  background: rgba(100, 116, 139, .12);
+  color: #475569;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Selected grouped transitions use the ordinary right-side Details panel.
+   The batch modal is opened by right-click or the container creation handle. */
+.transition-group-inspector {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: 14px;
+  color: var(--text-color, inherit);
+}
+.transition-group-inspector h3 { margin: 0 0 10px; }
+.transition-group-inspector p { margin: 0 0 10px; overflow-wrap: anywhere; }
+.transition-group-inspector .transition-group-description { color: var(--text-secondary, #94a3b8); }
+.transition-group-inspector-members { margin-top: 12px; }
+.transition-group-open-window {
+  border: 1px solid #64748b;
+  border-radius: 6px;
+  padding: 7px 10px;
+  background: #1e293b;
+  color: #f8fafc;
+  cursor: pointer;
+}
+
+/* Grouped-transition batch chooser: collapsible lane/container and skill trees. */
+.transition-group-nested > summary,
+.transition-group-source > summary { cursor: pointer; list-style-position: inside; }
+.transition-group-nested > summary:focus-visible,
+.transition-group-source > summary:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+.transition-group-nested > summary input,
+.transition-group-source > summary input { cursor: pointer; }
+.transition-group-inspector .transition-group-member[role="button"] { cursor: pointer; }
+.transition-group-inspector .transition-group-member[role="button"]:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+
+.transition-group-nested > summary::before,
+.transition-group-source > summary::before { content: "▸"; display: inline-block; color: #94a3b8; margin-right: 2px; }
+.transition-group-nested[open] > summary::before,
+.transition-group-source[open] > summary::before { content: "▾"; }
+
+/* Shared transition hierarchy in both Container Details and Transition Details.
+   A compound/lane is a navigational section, not an SCXML transition source.
+   Individual rows alone own event/condition/assignment editing actions. */
+.transition-tree {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+.transition-tree-children {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.transition-tree-container {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border-color, #475569);
+  border-radius: 8px;
+  background: rgba(100, 116, 139, 0.05);
+}
+.transition-tree-container > .transition-tree-children {
+  margin: 8px 0 0 3px;
+  padding-left: 8px;
+  border-left: 2px solid rgba(100, 116, 139, 0.4);
+}
+.transition-tree-container-heading,
+.transition-tree-skill-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.transition-tree-container-heading > svg {
+  flex: none;
+  color: var(--text-secondary, #94a3b8);
+}
+.transition-tree-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 5px;
+  padding: 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+.transition-tree-toggle:hover { background: rgba(148, 163, 184, 0.12); }
+.transition-tree-toggle:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+.transition-tree-toggle > svg { flex: none; }
+.transition-tree-toggle-label { overflow-wrap: anywhere; }
+.transition-tree-count {
+  margin-left: 3px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: var(--text-secondary, #94a3b8);
+  background: rgba(100, 116, 139, 0.16);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.transition-tree-skill {
+  min-width: 0;
+  border: 1px solid var(--border-color, #475569);
+  border-radius: 8px;
+  padding: 8px;
+}
+.transition-tree-skill-heading { flex-wrap: wrap; }
+.transition-tree-source-card {
+  flex: 1 1 140px;
+  min-width: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.transition-tree-skill-rows {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+}
+.transition-tree-item {
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+}
+.transition-tree-item-heading { gap: 5px; flex-wrap: wrap; }
+.transition-tree-item-heading .detail-card-title {
+  flex: 1 1 100px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.transition-tree-target {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+  padding-top: 5px;
+}
+.transition-tree-target > .exit-token-route-reference { flex: 1; min-width: 0; }
+.transition-tree-expression,
+.transition-tree-assignments {
+  margin-top: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.transition-tree-assignments { display: grid; gap: 3px; }
+.transition-tree-empty { color: var(--text-secondary, #94a3b8); font-size: 12px; }
+.transition-tree .transition-inspector-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 7px;
+  border: 1px solid var(--border-color, #64748b);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.transition-tree .transition-inspector-edit:hover { background: rgba(148, 163, 184, 0.12); }
+.transition-tree .transition-inspector-edit:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+
+.transition-tree-unresolved { color: var(--text-secondary, #94a3b8); font-size: 12px; overflow-wrap: anywhere; }

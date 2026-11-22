@@ -1,4 +1,4 @@
-import { lazy, Suspense, useId, useLayoutEffect, useRef } from "react";
+import { lazy, Suspense, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, InlineFeedback } from "../ui/index.js";
 
@@ -223,6 +223,193 @@ function UnsavedWorkflowDialog({ title, action, busy, error, status, onResolve }
   );
 }
 
+/** Editor-only grouped transition interaction; actual SCXML transitions stay individual. */
+function TransitionGroupDialog({ group }) {
+  const titleId = useId();
+  const [selectedIds, setSelectedIds] = useState(() => new Set(
+    (group.kind === "create" ? group.sources : group.members).map((item) => item.id),
+  ));
+  const [events, setEvents] = useState(() => Object.fromEntries(
+    (group.sources || []).map((source) => [source.id, source.events?.[0] || ""]),
+  ));
+  const [targetId, setTargetId] = useState(group.targetId || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const creating = group.kind === "create";
+  const entries = creating ? group.sources : group.members;
+  // Build an inspector tree from the actual container ancestry. A nested
+  // compound is a sub-group, never a second copy of its SCXML transitions.
+  const tree = { id: "root", groups: new Map(), sources: new Map() };
+  entries.forEach((entry) => {
+    let branch = tree;
+    (entry.path || []).forEach((part) => {
+      if (!branch.groups.has(part.id)) {
+        branch.groups.set(part.id, { id: part.id, label: part.label, groups: new Map(), sources: new Map() });
+      }
+      branch = branch.groups.get(part.id);
+    });
+    if (!branch.sources.has(entry.sourceId)) {
+      branch.sources.set(entry.sourceId, { label: entry.sourceLabel, entries: [] });
+    }
+    branch.sources.get(entry.sourceId).entries.push(entry);
+  });
+  const descendantEntries = (branch) => [
+    ...[...branch.sources.values()].flatMap((section) => section.entries),
+    ...[...branch.groups.values()].flatMap(descendantEntries),
+  ];
+  const toggleEntry = (id) => setSelectedIds((previous) => {
+    const next = new Set(previous);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
+  const toggleSource = (sourceEntries) => setSelectedIds((previous) => {
+    const next = new Set(previous);
+    const selected = sourceEntries.every((entry) => next.has(entry.id));
+    sourceEntries.forEach((entry) => selected ? next.delete(entry.id) : next.add(entry.id));
+    return next;
+  });
+  const apply = async (kind) => {
+    if (!selectedIds.size || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      await group.onApply({ kind, ids: [...selectedIds], targetId, events });
+    } catch (failure) {
+      setError(String(failure?.message || failure || "The transition operation could not be completed."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <CreationDialog
+      className="transition-group-dialog-overlay"
+      labelledBy={titleId}
+      onCancel={group.onClose}
+      busy={busy}
+    >
+      <div className="transition-group-dialog">
+        <div className="slot-create-modal-header">
+          <h3 id={titleId}>{creating ? "Create container transitions" : "Grouped transitions"}</h3>
+        </div>
+        <p>
+          <strong>{group.contextLabel}</strong> → <strong>{group.targetLabel || "Select target"}</strong>
+        </p>
+        {creating && (
+          <p className="transition-group-description">
+            Choose source skills and an event for each. Nested containers are available; sourced sub-state machines expose only their declared events.
+          </p>
+        )}
+        <div className="transition-group-actions">
+          <button type="button" disabled={busy} onClick={() => setSelectedIds(new Set(entries.map((entry) => entry.id)))}>
+            Select all
+          </button>
+          <button type="button" disabled={busy} onClick={() => setSelectedIds(new Set())}>
+            Select none
+          </button>
+          <span>{selectedIds.size} / {entries.length} selected</span>
+        </div>
+        <div className="transition-group-source-list">
+          {(() => {
+            const renderBranch = (branch) => (
+              <>
+                {[...branch.groups.values()].map((nested) => (
+                  <details className="transition-group-nested" key={nested.id}>
+                    <summary className="transition-group-nested-heading">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select all transitions in ${nested.label}`}
+                        disabled={busy}
+                        checked={descendantEntries(nested).every((entry) => selectedIds.has(entry.id))}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={() => toggleSource(descendantEntries(nested))}
+                      />
+                      <strong>{nested.label}</strong>
+                    </summary>
+                    <div className="transition-group-nested-children">{renderBranch(nested)}</div>
+                  </details>
+                ))}
+                {[...branch.sources.entries()].map(([sourceId, section]) => (
+                  <details className="transition-group-source" key={sourceId}>
+                    <summary className="transition-group-source-heading">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select all transitions from ${section.label}`}
+                        checked={section.entries.every((entry) => selectedIds.has(entry.id))}
+                        ref={(input) => { if (input) input.indeterminate = section.entries.some((entry) => selectedIds.has(entry.id)) && !section.entries.every((entry) => selectedIds.has(entry.id)); }}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={() => toggleSource(section.entries)}
+                        disabled={busy}
+                      />
+                      <strong>{section.label}</strong>
+                    </summary>
+              {section.entries.map((entry) => (
+                <div key={entry.id} className="transition-group-member">
+                  <label className="transition-group-member-label">
+                    <input type="checkbox" checked={selectedIds.has(entry.id)} onChange={() => toggleEntry(entry.id)} disabled={busy} />
+                    <span>
+                      {creating ? "New transition" : `${entry.event || "(no event)"} → ${entry.targetLabel || entry.targetId}`}
+                      {!creating && entry.condition && <small> · Condition: {entry.condition}</small>}
+                      {!creating && entry.assignmentCount > 0 && <small> · {entry.assignmentCount} assignment(s)</small>}
+                    </span>
+                  </label>
+                  {creating ? (
+                    <input
+                      type="text"
+                      aria-label={`Event for ${section.label}`}
+                      placeholder={entry.events?.length ? "Select or enter event" : "SCXML event descriptor"}
+                      list={`transition-group-events-${entry.id}`}
+                      value={events[entry.id] || ""}
+                      onChange={(event) => setEvents((current) => ({ ...current, [entry.id]: event.target.value }))}
+                      disabled={busy || !selectedIds.has(entry.id)}
+                    />
+                  ) : (
+                    <button type="button" onClick={() => group.onInspect?.(entry)} disabled={busy}>Inspect</button>
+                  )}
+                  {creating && (
+                    <datalist id={`transition-group-events-${entry.id}`}>
+                      {(entry.events || []).map((eventName) => <option key={eventName} value={eventName} />)}
+                    </datalist>
+                  )}
+                </div>
+              ))}
+                  </details>
+                ))}
+              </>
+            );
+            return renderBranch(tree);
+          })()}
+          {!entries.length && <p>No eligible source transitions were found.</p>}
+        </div>
+        <label className="transition-group-target-picker">
+          Destination
+          <select value={targetId} onChange={(event) => setTargetId(event.target.value)} disabled={busy}>
+            {!targetId && <option value="">Select target</option>}
+            {group.targets.map((target) => <option key={target.id} value={target.id}>{target.label}</option>)}
+          </select>
+        </label>
+        {(error || group.error) && <InlineFeedback tone="danger">{error || group.error}</InlineFeedback>}
+        <div className="transition-group-actions transition-group-footer">
+          <Button onClick={group.onClose} disabled={busy}>Close</Button>
+          {creating ? (
+            <Button variant="primary" disabled={busy || !selectedIds.size || !targetId} onClick={() => apply("create")}>
+              Create {selectedIds.size} transition(s)
+            </Button>
+          ) : (
+            <>
+              <Button disabled={busy || !selectedIds.size} onClick={() => apply("remove")}>Delete selected</Button>
+              <Button variant="primary" disabled={busy || !selectedIds.size || !targetId} onClick={() => apply("redirect")}>
+                Redirect selected
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </CreationDialog>
+  );
+}
+
 export default function EditorOverlays({
   loading,
   runtimePreparation,
@@ -231,6 +418,7 @@ export default function EditorOverlays({
   tabPathTooltip,
   condition,
   slots,
+  transitionGroup = null,
   slotRename = null,
   documentGuard = null,
   runtimeCommander = null,
@@ -281,6 +469,8 @@ export default function EditorOverlays({
         </div>
       )}
 
+      {transitionGroup && <TransitionGroupDialog key={transitionGroup.dialogKey} group={transitionGroup} />}
+
       <Suspense fallback={null}>
         {runtimeCommander && <RuntimeCommander {...runtimeCommander} />}
         {hint.isOpen && <HintPage onClose={hint.onClose} />}
@@ -314,6 +504,7 @@ export default function EditorOverlays({
             onHoverTransitionEdge={condition.onHoverTransitionEdge}
             initialTargetId={condition.drawer.initialTargetId}
             targetOnlyMode={condition.drawer.targetOnlyMode}
+            groupMemberMode={condition.drawer.groupMemberMode}
             containerEventMode={condition.drawer.containerEventMode}
             defaultScope={condition.drawer.defaultScope}
           />

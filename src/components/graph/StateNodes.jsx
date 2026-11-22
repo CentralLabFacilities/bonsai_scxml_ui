@@ -107,6 +107,15 @@ function EventPorts({ id, data, eventIds, editable }) {
           >
             {eventId}
           </span>
+          {data.transitionOrderByEvent?.[eventId] && (
+            <span
+              className="event-order-indicator"
+              title={`SCXML transition order: ${data.transitionOrderByEvent[eventId]}`}
+              aria-label={`SCXML order ${data.transitionOrderByEvent[eventId]}`}
+            >
+              #{data.transitionOrderByEvent[eventId]}
+            </span>
+          )}
           <ConnectionHandle
             id={eventId}
             type="source"

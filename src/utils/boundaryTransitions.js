@@ -1,8 +1,8 @@
 import { measureContainerTask } from "./containerPerf.js";
+import { isSuspiciousTransitionEvent, isTransitionTraceEnabled, traceTransitionEvent } from "./transitionEvents.js";
 import { COMPOUND_PADDING_X, getCompoundExitGutterWidth, getNodeSize } from "./editorGeometry.js";
 import { createEditorNodeIndex } from "./editorGraph.js";
 import { getCollapsedBoundaryLayout, getContainerExitEvents } from "./containerState.js";
-import { findContainerEventSources } from "./parallelTransitionSources.js";
 
 const sourceIdOf = (edge) =>
   edge?.data?.boundaryOriginalSource ||
@@ -219,7 +219,6 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
     if (owner) owner.data.events = [...(owner.data?.events || []), ...ports.values()];
   });
 
-  const parallelSourcesCache = new Map();
   const nextEdges = [];
   const helperKeys = new Set();
   const boundaryEventsByNode = new Map();
@@ -228,7 +227,23 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
       boundaryEventsByNode.set(anchor.id, new Map());
     }
     const map = boundaryEventsByNode.get(anchor.id);
-    if (!map.has(event.id)) map.set(event.id, { ...event, editorBoundarySynthetic: true });
+    const existing = map.get(event.id);
+    if (!existing) {
+      map.set(event.id, { ...event, editorBoundarySynthetic: true, transitionMembers: event.transitionMembers || [] });
+      return;
+    }
+    // Shared border handles have one entry per ACTUAL SCXML transition, not
+    // one event descriptor for each source. Keep the first stable descriptor
+    // for existing handle consumers and expose the complete list to inspection.
+    const seen = new Set((existing.transitionMembers || []).map((member) => member.edgeId));
+    const members = [...(existing.transitionMembers || [])];
+    (event.transitionMembers || []).forEach((member) => {
+      if (!seen.has(member.edgeId)) {
+        members.push(member);
+        seen.add(member.edgeId);
+      }
+    });
+    map.set(event.id, { ...existing, transitionMembers: members });
   };
 
   semanticEdges.forEach(({ edge, sourceEntries, sourceId, sourceHandle, semanticTargetId }) => {
@@ -242,46 +257,10 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
       return;
     }
 
-    // A shared external exit is shown from every matching skill in
-    // its enclosing Compound, just as it already is for a Parallel.
-    // Choose the closest crossed container: do not accidentally pull
-    // unrelated Wait skills from an outer container into a nested one.
-    // These helpers are presentation only, not additional SCXML edges.
-    const sourceSteps = getSourceSteps(sourceNode.id, semanticTargetNode);
-    const sharedStep = sourceSteps.find((step) => step.kind === "compound" || step.kind === "parallel");
-    if (sharedStep) {
-      const owner = byId.get(sharedStep.container.id);
-      const sourceName = String(sourceNode.data?.fullSkillName || sourceNode.data?.label || sourceNode.id)
-        .split("#")[0]
-        .split(".")
-        .pop();
-      const rawEvent =
-        String(edge.data?.boundaryImportedRawEvent || "").trim() || `${sourceName}.${primarySource.sourceHandle}`;
-      const cacheKey = `${owner.id}\u0000${rawEvent}`;
-      if (!parallelSourcesCache.has(cacheKey)) {
-        parallelSourcesCache.set(
-          cacheKey,
-          findContainerEventSources({
-            owner,
-            rawEvent,
-            nodes,
-            index: graphIndex,
-          }),
-        );
-      }
-      const sharedSources = parallelSourcesCache.get(cacheKey);
-      if (sharedSources.length > 0) {
-        const combined = new Map();
-        // Preserve the original source and keep it as primary for
-        // deterministic outer-edge placement and stable IDs.
-        [primarySource, ...sharedSources].forEach((entry) => {
-          if (!entry || !byId.has(entry.sourceId)) return;
-          const key = `${entry.sourceId}|${entry.sourceHandle}`;
-          if (!combined.has(key)) combined.set(key, entry);
-        });
-        validSources = [...combined.values()];
-      }
-    }
+    // Never infer extra logical sources from identical event descriptors.
+    // Distinct skill transitions remain distinct even when the event and
+    // target happen to match. A legacy explicit multi-source record can still
+    // be displayed, but only its declared sources are used.
 
     // Project wildcard/imported handles that are not in a skill API
     // as display-only handles. Never create a semantic transition on
@@ -326,6 +305,21 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
     }
 
     const importedRawEvent = String(edge.data?.boundaryImportedRawEvent || "").trim();
+    const suspiciousEvent = isSuspiciousTransitionEvent(importedRawEvent);
+    if (suspiciousEvent || isTransitionTraceEnabled()) {
+      traceTransitionEvent("Boundary projection / semantic edge", {
+        edgeId: edge.id,
+        sourceId,
+        sourceHandle,
+        visualSourceId: edge.source,
+        visualSourceHandle: edge.sourceHandle,
+        targetId: semanticTargetId,
+        importedRawEvent,
+        boundaryOriginalSource: edge.data?.boundaryOriginalSource || "",
+        boundaryOriginalSourceHandle: edge.data?.boundaryOriginalSourceHandle || "",
+        nestingDepth: sourcePaths[0]?.steps?.length || 0,
+      }, suspiciousEvent);
+    }
     const baseName =
       sourceNode.data?.label ||
       String(sourceNode.data?.fullSkillName || "state")
@@ -333,8 +327,13 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
         .split(".")
         .pop();
     const exitLabel = importedRawEvent || `${baseName}.${sourceHandle}`;
-    const exitId = String(edge.data?.boundaryExitId || "").trim() || `${sourceId}-${sourceHandle}`;
     const crossedKinds = new Set();
+    // A boundary port is a PRESENTATION anchor for one logical target in one
+    // container/lane. It must not be keyed by the source's event descriptor:
+    // two different skills/conditions may need the same port.
+    const exitIdFor = (anchor) =>
+      `exit-${encodeURIComponent(anchor.id)}-${encodeURIComponent(semanticTargetId)}`;
+    let finalExitId = "";
     let finalSourceId = sourceId;
     let finalSourceHandle = sourceHandle;
 
@@ -344,22 +343,26 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
 
       path.steps.forEach((step) => {
         crossedKinds.add(step.kind);
+        const stepExitId = exitIdFor(step.anchor);
+        finalExitId = stepExitId;
         updateBoundaryEvent(step.anchor, {
-          id: exitId,
-          name: exitLabel,
+          id: stepExitId,
+          name: String(semanticTargetNode.data?.label || semanticTargetNode.id),
           rawEvent: exitLabel,
           target: edge.target,
-          sourceNodeId: sourceId,
-          transitionHandleId: sourceHandle,
-          ...(validSources.length > 1
-            ? {
-                sourceNodeIds: validSources.map((entry) => entry.sourceId),
-                transitionHandleIds: validSources.map((entry) => entry.sourceHandle),
-              }
-            : {}),
+          sourceNodeId: path.sourceId,
+          transitionHandleId: path.sourceHandle,
+          transitionMembers: [{
+            edgeId: edge.id,
+            sourceId: path.sourceId,
+            sourceHandle: path.sourceHandle,
+            targetId: semanticTargetId,
+          }],
         });
 
-        const helperKey = `${currentSourceId}|${currentSourceHandle}|` + `${step.anchor.id}|${exitId}`;
+        // Keep individual SCXML transitions independently inspectable even if
+        // they share their source event, target, and boundary point.
+        const helperKey = `${edge.id}|${currentSourceId}|${currentSourceHandle}|${step.anchor.id}|${stepExitId}`;
         if (!helperKeys.has(helperKey)) {
           helperKeys.add(helperKey);
           nextEdges.push({
@@ -369,10 +372,10 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
             source: currentSourceId,
             target: step.anchor.id,
             sourceHandle: currentSourceHandle,
-            targetHandle: `target-${exitId}`,
+            targetHandle: `target-${stepExitId}`,
             type: "smoothstep",
-            selectable: false,
-            focusable: false,
+            selectable: true,
+            focusable: true,
             style: {
               // The helper is solid and neutral at rest.
               // Hover and selection style it like its outer transition.
@@ -381,12 +384,12 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
             data: {
               boundaryInternalEdge: true,
               boundaryKind: step.kind,
-              boundaryExitId: exitId,
+              boundaryExitId: stepExitId,
+              boundarySemanticEdgeId: edge.id,
               boundaryOriginalSource: path.sourceId,
               boundaryOriginalSourceHandle: path.sourceHandle,
-              // A second matching skill/lane shows the same
-              // enclosing SCXML transition, but does not own it.
-              // This flag affects presentation only.
+              // An explicit legacy combined record can name several sources.
+              // This flag is presentation-only and never creates extra semantics.
               ...(pathIndex > 0
                 ? {
                     implicitSharedExit: true,
@@ -397,18 +400,18 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
               ...(step.kind === "compound"
                 ? {
                     compoundInternalEdge: true,
-                    compoundExitId: exitId,
+                    compoundExitId: stepExitId,
                   }
                 : {
                     parallelInternalEdge: true,
-                    parallelExitId: exitId,
+                    parallelExitId: stepExitId,
                   }),
             },
           });
         }
 
         currentSourceId = step.anchor.id;
-        currentSourceHandle = exitId;
+        currentSourceHandle = stepExitId;
       });
 
       if (pathIndex === 0) {
@@ -429,19 +432,19 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
         boundaryOriginalSourceHandle: sourceHandle,
         ...(validSources.length > 1 ? { boundaryOriginalSources: validSources } : {}),
         ...(importedRawEvent ? { boundaryImportedRawEvent: importedRawEvent } : {}),
-        boundaryExitId: exitId,
+        boundaryExitId: finalExitId,
         ...(crossedKinds.has("compound")
           ? {
               compoundOriginalSource: sourceId,
               compoundOriginalSourceHandle: sourceHandle,
-              compoundExitId: exitId,
+              compoundExitId: finalExitId,
             }
           : {}),
         ...(crossedKinds.has("parallel")
           ? {
               parallelOriginalSource: sourceId,
               parallelOriginalSourceHandle: sourceHandle,
-              parallelExitId: exitId,
+              parallelExitId: finalExitId,
             }
           : {}),
       },
@@ -520,6 +523,9 @@ const isManagedBoundaryEvent = (event) => Boolean(event?.sourceNodeId && event?.
 const sourceKeyOf = (sourceId, sourceHandle) => `${String(sourceId || "")}|${String(sourceHandle || "")}`;
 
 const eventSourceEntriesOf = (event) => {
+  if (Array.isArray(event?.transitionMembers) && event.transitionMembers.length > 0) {
+    return event.transitionMembers;
+  }
   const sourceIds = Array.isArray(event?.sourceNodeIds) ? event.sourceNodeIds.map(String) : [];
   const handles = Array.isArray(event?.transitionHandleIds) ? event.transitionHandleIds.map(String) : [];
 
@@ -644,8 +650,22 @@ const rebuildBoundaryTransitionsIncrementalImpl = (
     }
 
     const events = node.data?.events || [];
-    const nextEvents = events.filter((event) => !matchesManagedEvent(event));
-    if (nextEvents.length === events.length) return node;
+    const nextEvents = events.flatMap((event) => {
+      if (!matchesManagedEvent(event)) return [event];
+      // A shared target-port may have members from several skills. A targeted
+      // rebuild must remove only the edited members; the others keep the port.
+      if (!Array.isArray(event.transitionMembers)) return [];
+      const survivors = event.transitionMembers.filter((entry) => !matchesSourceEntry(entry));
+      if (survivors.length === 0) return [];
+      const first = survivors[0];
+      return [{
+        ...event,
+        sourceNodeId: first.sourceId,
+        transitionHandleId: first.sourceHandle,
+        transitionMembers: survivors,
+      }];
+    });
+    if (nextEvents.length === events.length && nextEvents.every((event, index) => event === events[index])) return node;
 
     affectedNodeIds.add(node.id);
     return {
@@ -712,7 +732,23 @@ const rebuildBoundaryTransitionsIncrementalImpl = (
     if (generatedEvents.length === 0) return node;
 
     const eventsById = new Map((node.data?.events || []).map((event) => [event.id, event]));
-    generatedEvents.forEach((event) => eventsById.set(event.id, event));
+    generatedEvents.forEach((event) => {
+      const existing = eventsById.get(event.id);
+      if (!existing || !Array.isArray(event.transitionMembers)) {
+        eventsById.set(event.id, event);
+        return;
+      }
+      const membersById = new Map((existing.transitionMembers || []).map((member) => [member.edgeId, member]));
+      event.transitionMembers.forEach((member) => membersById.set(member.edgeId, member));
+      const members = [...membersById.values()];
+      eventsById.set(event.id, {
+        ...existing,
+        ...event,
+        sourceNodeId: members[0]?.sourceId || event.sourceNodeId,
+        transitionHandleId: members[0]?.sourceHandle || event.transitionHandleId,
+        transitionMembers: members,
+      });
+    });
     affectedNodeIds.add(node.id);
 
     const partialWidth = Number(partialNode.style?.width) || 0;

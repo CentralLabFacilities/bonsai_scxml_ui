@@ -203,6 +203,7 @@ function ConditionModal({
   onHoverTransitionEdge,
   initialTargetId = null,
   targetOnlyMode = false,
+  groupMemberMode = false,
   containerEventMode = false,
   defaultScope = null,
   draftSessionKey = 0,
@@ -747,7 +748,7 @@ function ConditionModal({
 
   const handleMove = (transitionId, neighborId, event) => {
     event.stopPropagation();
-    if (targetOnlyMode || !neighborId) return;
+    if (targetOnlyMode || groupMemberMode || !neighborId) return;
     onHoverTransitionEdge?.(null);
     captureOrderPositions();
     const movingIndex = transitionsState.findIndex((item) => item.transitionId === transitionId);
@@ -763,7 +764,7 @@ function ConditionModal({
   };
 
   const handleDragOverTransition = (event, targetId) => {
-    if (targetOnlyMode || !draggedTransitionIdRef.current) return;
+    if (targetOnlyMode || groupMemberMode || !draggedTransitionIdRef.current) return;
     const moving = transitionsState.find((item) => item.transitionId === draggedTransitionIdRef.current);
     const target = transitionsState.find((item) => item.transitionId === targetId);
     if (!moving || !target || moving.scopeId !== target.scopeId) {
@@ -780,7 +781,7 @@ function ConditionModal({
   };
 
   const handleDropTransition = (event, targetId) => {
-    if (targetOnlyMode) return;
+    if (targetOnlyMode || groupMemberMode) return;
     event.preventDefault();
     event.stopPropagation();
     const movingId = draggedTransitionIdRef.current;
@@ -806,7 +807,7 @@ function ConditionModal({
   };
 
   const handleAddTransition = (eventOverride = null) => {
-    if (targetOnlyMode && !containerEventMode) return;
+    if (groupMemberMode || (targetOnlyMode && !containerEventMode)) return;
 
     const eventId = String((eventOverride ?? newTransitionEvent) || normalizedEvents[0]?.id || "").trim();
     if (!isValidScxmlEventDescriptor(eventId)) {
@@ -840,6 +841,7 @@ function ConditionModal({
   };
 
   const handleDeleteTransition = (transitionId, event) => {
+    if (groupMemberMode) return;
     event.stopPropagation();
     onHoverTransitionEdge?.(null);
     const index = transitionsState.findIndex((item) => item.transitionId === transitionId);
@@ -1084,6 +1086,7 @@ function ConditionModal({
       normalizedTransitions.push({
         transitionId: transition.transitionId,
         edgeId: transition.edgeId,
+        sourceNodeId: transition.sourceNodeId || null,
         event: transition.event,
         target: transition.target,
         targetLabel: transition.targetLabel || getTargetDisplayName(transition.target, availableTargets),
@@ -1196,19 +1199,23 @@ function ConditionModal({
                           onDragOver={(event) => handleDragOverTransition(event, transition.transitionId)}
                           onDrop={(event) => handleDropTransition(event, transition.transitionId)}
                           onClick={() => setSelectedTransitionId(transition.transitionId)}
+                          onDoubleClick={() => {
+                            setSelectedTransitionId(transition.transitionId);
+                            conditionCardRef.current?.scrollIntoView({ block: "nearest" });
+                          }}
                           onMouseEnter={(event) => onHoverTransitionEdge?.(transition.edgeId || null, event)}
                           onMouseLeave={(event) => onHoverTransitionEdge?.(null, event)}
                         >
                           <span
                             className="transition-drag-handle"
                             role="button"
-                            tabIndex={targetOnlyMode ? -1 : 0}
-                            draggable={!targetOnlyMode}
+                            tabIndex={targetOnlyMode || groupMemberMode ? -1 : 0}
+                            draggable={!targetOnlyMode && !groupMemberMode}
                             aria-label={`Drag to reorder transition ${localIndex + 1} within ${scope?.label || "scope"}`}
                             title={targetOnlyMode ? "Reordering is disabled" : "Reorder only within this SCXML scope"}
                             onClick={(event) => event.stopPropagation()}
                             onKeyDown={(event) => {
-                              if (targetOnlyMode || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+                              if (targetOnlyMode || groupMemberMode || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
                               event.preventDefault();
                               handleMove(
                                 transition.transitionId,
@@ -1217,7 +1224,7 @@ function ConditionModal({
                               );
                             }}
                             onDragStart={(event) => {
-                              if (targetOnlyMode) {
+                              if (targetOnlyMode || groupMemberMode) {
                                 event.preventDefault();
                                 return;
                               }
@@ -1239,6 +1246,11 @@ function ConditionModal({
                                 .join("\n") || undefined
                             }
                           >
+                            {groupMemberMode && transition.sourceNodeName && (
+                              <div className="transition-member-source-name" title={transition.sourceNodeName}>
+                                Source: {transition.sourceNodeName}
+                              </div>
+                            )}
                             <div className="transition-order-title-row">
                               <span className="transition-priority">#{localIndex + 1}</span>
                               {containerEventMode ? (
@@ -1313,7 +1325,7 @@ function ConditionModal({
                           <div className="transition-order-actions" onClick={(event) => event.stopPropagation()}>
                             <button
                               className="order-btn"
-                              disabled={targetOnlyMode || !previousInScope}
+                              disabled={targetOnlyMode || groupMemberMode || !previousInScope}
                               onClick={(event) =>
                                 handleMove(transition.transitionId, previousInScope?.transitionId, event)
                               }
@@ -1323,7 +1335,7 @@ function ConditionModal({
                             </button>
                             <button
                               className="order-btn"
-                              disabled={targetOnlyMode || !nextInScope}
+                              disabled={targetOnlyMode || groupMemberMode || !nextInScope}
                               onClick={(event) => handleMove(transition.transitionId, nextInScope?.transitionId, event)}
                               title="Move down"
                             >
@@ -1331,7 +1343,7 @@ function ConditionModal({
                             </button>
                             <button
                               className="transition-delete-button"
-                              disabled={targetOnlyMode && !containerEventMode}
+                              disabled={groupMemberMode || (targetOnlyMode && !containerEventMode)}
                               onClick={(event) => handleDeleteTransition(transition.transitionId, event)}
                               title="Delete transition"
                             >
@@ -1375,7 +1387,7 @@ function ConditionModal({
                   aria-label="New SCXML event descriptor"
                   placeholder={containerEventMode ? "Wait.success.* or success.*" : "Exit token or wildcard"}
                   value={newTransitionEvent}
-                  disabled={targetOnlyMode && !containerEventMode}
+                  disabled={groupMemberMode || (targetOnlyMode && !containerEventMode)}
                   onChange={(event) => setNewTransitionEvent(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && !event.isComposing) {
@@ -1392,8 +1404,8 @@ function ConditionModal({
                 <button
                   className="filter-button transition-primary-button transition-add-button"
                   type="button"
-                  disabled={targetOnlyMode && !containerEventMode}
-                  title={targetOnlyMode && !containerEventMode ? "Container exit events are fixed." : "Add transition"}
+                  disabled={groupMemberMode || (targetOnlyMode && !containerEventMode)}
+                  title={groupMemberMode ? "Create transitions from the container creation handle." : targetOnlyMode && !containerEventMode ? "Container exit events are fixed." : "Add transition"}
                   onClick={() => handleAddTransition()}
                 >
                   <FiPlus /> Add
@@ -1776,10 +1788,11 @@ function ConditionModal({
             </div>
           </div>
 
-          <div className="step-card">
+          <div className={`step-card ${groupMemberMode ? "transition-step-locked" : ""}`} inert={groupMemberMode}>
             <div className="step-card-header">
               <span className="step-number">4</span>
               <span className="step-title">Target</span>
+              {groupMemberMode && <span className="transition-locked-label">Use group batch dialog to redirect</span>}
             </div>
 
             <div className="step-card-body transition-step-body">

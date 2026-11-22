@@ -81,7 +81,7 @@ function CollapsedSlotAnchor({ data }) {
   );
 }
 
-function BoundaryExits({ events }) {
+function BoundaryExits({ events, contextId, onOpenTransitionGroup }) {
   if (events.length === 0) return null;
   return (
     <div className="compound-frame-exits">
@@ -99,7 +99,27 @@ function BoundaryExits({ events }) {
               isConnectableStart={false}
               isConnectableEnd={false}
             />
-            <span className="compound-frame-exit-label" title={label}>
+            <span
+              className="compound-frame-exit-label nodrag nopan"
+              title={label}
+              role={event.transitionMembers?.length ? "button" : undefined}
+              tabIndex={event.transitionMembers?.length ? 0 : undefined}
+              onClick={(interaction) => {
+                if (!event.transitionMembers?.length) return;
+                interaction.stopPropagation();
+                onOpenTransitionGroup?.({
+                  kind: "inspect",
+                  contextId,
+                  targetId: event.target,
+                  memberEdgeIds: event.transitionMembers.map((member) => member.edgeId),
+                });
+              }}
+              onKeyDown={(interaction) => {
+                if (interaction.key !== "Enter" && interaction.key !== " ") return;
+                interaction.preventDefault();
+                interaction.currentTarget.click();
+              }}
+            >
               {label}
             </span>
             <ConnectionHandle
@@ -179,6 +199,14 @@ export function CompoundNode({ id, data = {}, selected = false }) {
         lineStyle={{ pointerEvents: "all" }}
       />
       <IncomingTransitionHandle />
+      <ConnectionHandle
+        id="container-create-transition"
+        type="source"
+        position={Position.Right}
+        className="container-create-transition-handle"
+        title="Create outgoing transition from this container"
+        aria-label="Create outgoing transition from this container"
+      />
       {/* Display-only anchor for the compound's initial-child arrow. */}
       <Handle
         id="compound-entry"
@@ -197,7 +225,7 @@ export function CompoundNode({ id, data = {}, selected = false }) {
       />
       <ContainerHeader id={id} data={data} type="compound" />
       <CollapsedSlotAnchor data={data} />
-      {!isCollapsed && <BoundaryExits events={events} />}
+      {!isCollapsed && <BoundaryExits events={events} contextId={id} onOpenTransitionGroup={data.onOpenTransitionGroup} />}
       {isCollapsed &&
         events.map((event) => (
           <ConnectionHandle
@@ -287,6 +315,14 @@ export function ParallelNode({ id, data = {}, selected = false }) {
       />
       <StateActionBadges id={id} data={data} />
       <IncomingTransitionHandle handleId="target" className="parallel-group-handle" />
+      <ConnectionHandle
+        id="container-create-transition"
+        type="source"
+        position={Position.Right}
+        className="container-create-transition-handle"
+        title="Create outgoing transition from this parallel"
+        aria-label="Create outgoing transition from this parallel"
+      />
       <ContainerHeader id={id} data={data} type="parallel" />
       <CollapsedSlotAnchor data={data} />
       {/* A Parallel can also catch global SCXML events without a skill
@@ -347,6 +383,14 @@ export function ParallelLaneNode({ id, data = {}, selected = false }) {
       </div>
       {/* Explicit entry for SCXML transitions targeting the lane itself. */}
       <IncomingTransitionHandle />
+      <ConnectionHandle
+        id="container-create-transition"
+        type="source"
+        position={Position.Right}
+        className="container-create-transition-handle"
+        title="Create outgoing transition from this lane"
+        aria-label="Create outgoing transition from this lane"
+      />
       {/* Display-only entry point for this parallel branch. */}
       <ConnectionHandle
         type="source"
@@ -364,7 +408,7 @@ export function ParallelLaneNode({ id, data = {}, selected = false }) {
         title="Parallel branch entry"
         aria-label="Parallel branch entry"
       />
-      <BoundaryExits events={events} />
+      <BoundaryExits events={events} contextId={id} onOpenTransitionGroup={data.onOpenTransitionGroup} />
     </div>
   );
 }

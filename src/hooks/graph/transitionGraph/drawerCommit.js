@@ -36,6 +36,86 @@ export const createTransitionDrawerCommitHandler =
         });
       return;
     }
+    if (drawerData.groupMemberMode) {
+      // A grouped outgoing edge has no condition or assignments of its own.
+      // Step 1 lists real SCXML members; changing steps 2/3 updates only the
+      // corresponding semantic transition(s), never the generated group edge.
+      const updates = new Map(
+        (updatedTransitions || [])
+          .filter((item) => item?.edgeId)
+          .map((item) => [String(item.edgeId), item]),
+      );
+      if (!updates.size) return;
+      const editedBySource = new Map();
+      let changed = false;
+      const nextEdges = edges.map((edge) => {
+        const update = updates.get(String(edge.id));
+        if (!update) return edge;
+        const sourceId = getLogicalEdgeSourceId(edge);
+        // Event/target changes belong to the explicit batch operation. Avoid
+        // silently rewriting any routes while editing individual metadata.
+        if (update.sourceNodeId !== sourceId ||
+            String(update.target) !== String(edge.target) ||
+            String(update.event) !== String(getLogicalEdgeSourceHandle(edge))) return edge;
+        const cond = String(update.cond || "");
+        const assignments = (update.assignments || []).map(({ location, expr }) => ({ location, expr }));
+        const before = (edge.data?.assignments ||
+          (edge.data?.assign?.location ? [edge.data.assign] : []))
+          .map(({ location, expr }) => ({ location, expr }));
+        if (cond === String(edge.data?.cond || "") && JSON.stringify(assignments) === JSON.stringify(before)) return edge;
+        changed = true;
+        if (!editedBySource.has(sourceId)) editedBySource.set(sourceId, []);
+        editedBySource.get(sourceId).push({ edge, cond, assignments });
+        const first = assignments[0] || null;
+        return {
+          ...edge,
+          data: {
+            ...(edge.data || {}),
+            cond,
+            assignments,
+            assign: first,
+            assignLocation: first?.location || "",
+            assignExpr: first?.expr || "",
+          },
+        };
+      });
+      if (!changed) return;
+      // Keep source-node event metadata consistent with semantic edge data so
+      // subsequent editor export cannot restore obsolete conditions/assigns.
+      const nextNodes = nodes.map((node) => {
+        const edits = editedBySource.get(node.id);
+        if (!edits?.length) return node;
+        const events = [...(node.data?.events || [])];
+        const used = new Set();
+        for (const { edge, cond, assignments } of edits) {
+          const handle = String(getLogicalEdgeSourceHandle(edge));
+          const oldCond = String(edge.data?.cond || "");
+          const find = (sameCondition) => events.findIndex((event, index) =>
+            !used.has(index) && String(event?.id || "") === handle &&
+            String(event?.target || "") === String(edge.target) &&
+            (!sameCondition || String(event?.cond || "") === oldCond),
+          );
+          let index = find(true);
+          if (index < 0) index = find(false);
+          if (index < 0) continue;
+          used.add(index);
+          const first = assignments[0] || null;
+          events[index] = {
+            ...events[index], cond, assignments, assign: first,
+            assignLocation: first?.location || "",
+            assignExpr: first?.expr || "",
+          };
+        }
+        return { ...node, data: { ...node.data, events } };
+      });
+      updateGraph({ nodes: nextNodes, edges: nextEdges });
+      for (const sourceId of editedBySource.keys()) {
+        void syncTransitionsForSource?.(sourceId, { preserveContainerOrder: true });
+      }
+      if (!keepOpen) setDrawerData((previous) => ({ ...previous, isOpen: false }));
+      return;
+    }
+
     if (drawerData.containerEventMode) {
       // Parallel transitions are semantic events on their container, never
       // a collection of independent lane transitions. Publish nodes/edges

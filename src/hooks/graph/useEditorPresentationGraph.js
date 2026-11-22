@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 
 import { getCollapsedTransitionSource } from "../../utils/editorGraph.js";
+import { getLogicalEdgeSourceHandle, getLogicalEdgeSourceId } from "../../utils/transitionSemantics.js";
 import {
   getCollapsedBoundaryLayout,
   getContainerExitEvents,
@@ -53,6 +54,7 @@ function useNodeActionForwarders(handlers) {
   const onCommitParameter = useCallback((...args) => handlersRef.current.updateNodeParameter?.(...args), []);
   const onOpenSlot = useCallback((...args) => handlersRef.current.handleOpenSlot?.(...args), []);
   const onOpenTransition = useCallback((...args) => handlersRef.current.handleOpenTransition?.(...args), []);
+  const onOpenTransitionGroup = useCallback((...args) => handlersRef.current.onOpenTransitionGroup?.(...args), []);
   const onOpenSubMachine = useCallback((...args) => handlersRef.current.handleOpenSubMachine?.(...args), []);
   const onToggleCollapse = useCallback((...args) => handlersRef.current.handleToggleContainerCollapse?.(...args), []);
   const onContainerResizeStart = useCallback((...args) => handlersRef.current.onContainerResizeStart?.(...args), []);
@@ -65,6 +67,7 @@ function useNodeActionForwarders(handlers) {
     onCommitParameter,
     onOpenSlot,
     onOpenTransition,
+    onOpenTransitionGroup,
     onOpenSubMachine,
     onToggleCollapse,
     onContainerResizeStart,
@@ -94,6 +97,7 @@ export function useEditorPresentationGraph({
   parameterValueVariables = [],
   handleOpenSlot,
   handleOpenTransition,
+  onOpenTransitionGroup,
   handleOpenSubMachine,
   handleToggleContainerCollapse,
   onContainerResizeStart,
@@ -133,6 +137,7 @@ export function useEditorPresentationGraph({
     onCommitParameter,
     onOpenSlot,
     onOpenTransition,
+    onOpenTransitionGroup: forwardOpenTransitionGroup,
     onOpenSubMachine,
     onToggleCollapse,
     onContainerResizeStart: forwardResizeStart,
@@ -145,6 +150,7 @@ export function useEditorPresentationGraph({
     updateNodeParameter,
     handleOpenSlot,
     handleOpenTransition,
+    onOpenTransitionGroup,
     handleOpenSubMachine,
     handleToggleContainerCollapse,
     onContainerResizeStart,
@@ -332,6 +338,34 @@ export function useEditorPresentationGraph({
     return result;
   }, [semanticNodes, outgoingTransitionHandlesByNodeId]);
 
+  // SCXML transition order is source-local and independent from the node's
+  // success/error/fatal presentation categories. Keep the source arrays in
+  // order; never sort semantic transitions to make event rows look organized.
+  const transitionOrderByNodeId = useMemo(() => {
+    const counts = new Map();
+    const byNode = new Map();
+    edges.forEach((edge) => {
+      if (
+        edge.data?.boundaryInternalEdge || edge.data?.compoundInternalEdge ||
+        edge.data?.parallelInternalEdge || edge.data?.compoundInitialEdge ||
+        edge.data?.parallelEntryEdge || edge.data?.editorVisualProjection
+      ) return;
+      const sourceId = String(getLogicalEdgeSourceId(edge) || "");
+      const eventName = String(getLogicalEdgeSourceHandle(edge) || "");
+      if (!sourceId || !eventName) return;
+      const order = (counts.get(sourceId) || 0) + 1;
+      counts.set(sourceId, order);
+      if (!byNode.has(sourceId)) byNode.set(sourceId, new Map());
+      const byEvent = byNode.get(sourceId);
+      if (!byEvent.has(eventName)) byEvent.set(eventName, []);
+      byEvent.get(eventName).push(order);
+    });
+    return new Map([...byNode].map(([id, byEvent]) => {
+      const entries = [...byEvent].map(([eventName, orders]) => [eventName, orders.join(", ")]);
+      return [id, { values: Object.fromEntries(entries), signature: JSON.stringify(entries) }];
+    }));
+  }, [edges]);
+
   const collapsedParallelTransitionHandlesByNodeId = useMemo(() => {
     const result = new Map();
 
@@ -379,6 +413,7 @@ export function useEditorPresentationGraph({
       outgoingTransitionHandlesByNodeId,
       unexposedTransitionHandlesByNodeId,
       collapsedParallelTransitionHandlesByNodeId,
+      transitionOrderByNodeId,
       reconnectableIncomingEdgeByNodeId,
       activeMode,
       onAddLane,
@@ -389,6 +424,7 @@ export function useEditorPresentationGraph({
       parameterValueVariables,
       onOpenSlot,
       onOpenTransition,
+      forwardOpenTransitionGroup,
       onOpenSubMachine,
       onToggleCollapse,
       forwardResizeStart,
@@ -403,6 +439,8 @@ export function useEditorPresentationGraph({
 
       const result = displayNodes.map((n) => {
         const hidden = hiddenNodeIds.has(n.id);
+        const transitionOrderInfo = transitionOrderByNodeId.get(n.id) || null;
+        const transitionOrderSignature = transitionOrderInfo?.signature || "";
         const outgoingTransitionInfo = outgoingTransitionHandlesByNodeId.get(n.id) || null;
         const outgoingTransitionSignature = outgoingTransitionInfo?.signature || "";
         const unexposedTransitionHandles = unexposedTransitionHandlesByNodeId.get(n.id) || [];
@@ -441,6 +479,7 @@ export function useEditorPresentationGraph({
           cached.hidden === hidden &&
           cached.forceNoExpandParent === forceNoExpandParent &&
           cached.outgoingTransitionSignature === outgoingTransitionSignature &&
+          cached.transitionOrderSignature === transitionOrderSignature &&
           cached.unexposedTransitionSignature === unexposedTransitionSignature &&
           cached.collapsedTransitionSignature === collapsedTransitionSignature &&
           cached.reconnectIncomingEdgeId === reconnectIncomingEdgeId &&
@@ -459,6 +498,7 @@ export function useEditorPresentationGraph({
           mode: activeMode,
           initialScope: n.parentId ? "container" : "root",
           outgoingTransitionHandles: outgoingTransitionInfo?.handles || [],
+          transitionOrderByEvent: transitionOrderInfo?.values || null,
           unexposedTransitionHandles,
           collapsedTransitionHandles,
           reconnectIncomingEdgeId,
@@ -473,6 +513,7 @@ export function useEditorPresentationGraph({
             : {}),
           onOpenSlot,
           onOpenTransition,
+          onOpenTransitionGroup: forwardOpenTransitionGroup,
           slotConnectionDrag: effectiveSlotConnectionDrag,
           onToggleCollapse,
           onContainerResizeStart: forwardResizeStart,
@@ -521,6 +562,7 @@ export function useEditorPresentationGraph({
           hidden,
           forceNoExpandParent,
           outgoingTransitionSignature,
+          transitionOrderSignature,
           unexposedTransitionSignature,
           collapsedTransitionSignature,
           reconnectIncomingEdgeId,

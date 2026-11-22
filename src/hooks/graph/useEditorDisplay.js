@@ -1,5 +1,4 @@
-import { isBoundaryTransitionFragment } from "../../utils/transitionVisualOwnership.js";
-import { projectParallelLaneExitEdges } from "../../utils/parallelExitProjection.js";
+import { isBoundaryTransitionFragment, projectContainerTransitionGroups } from "../../utils/transitionVisualOwnership.js";
 import { useLayoutEffect, useMemo, useRef } from "react";
 import { MarkerType } from "@xyflow/react";
 import {
@@ -433,36 +432,13 @@ export function useEditorDisplay({
     [transitionStructureEdges, transitionNodeById],
   );
 
-  // A parallel catches an event from any matching lane. Derive the other
-  // lane-to-target paths for rendering only: one canonical edge remains in
-  // document state and in SCXML export.
-  const renderTransitionEdges = useMemo(() => {
-    // Helpers are owned by canonical transitions. Only unambiguous helpers
-    // may be selected/deleted; never edit helper objects in document state.
-    const ownerByExit = new Map();
-    for (const edge of normalizedTransitionEdges) {
-      if (isBoundaryTransitionFragment(edge)) continue;
-      const exitId = edge.data?.boundaryExitId;
-      if (!exitId) continue;
-      const key = String(exitId);
-      ownerByExit.set(key, ownerByExit.has(key) ? null : edge);
-    }
-    const displayEdges = normalizedTransitionEdges.map((edge) => {
-      if (!isBoundaryTransitionFragment(edge)) return edge;
-      const exitId = edge.data?.boundaryExitId || edge.data?.compoundExitId || edge.data?.parallelExitId;
-      const owner = exitId ? ownerByExit.get(String(exitId)) : null;
-      return owner
-        ? {
-            ...edge,
-            selectable: true,
-            deletable: true,
-            focusable: true,
-            data: { ...(edge.data || {}), editorVisualOwnerId: owner.id },
-          }
-        : edge;
-    });
-    return [...displayEdges, ...projectParallelLaneExitEdges(displayEdges, transitionNodeById)];
-  }, [normalizedTransitionEdges, transitionNodeById]);
+  // Collapse outgoing container transitions for presentation only. Each
+  // SCXML transition (and its ordered source/event/condition/assignments)
+  // remains independent in document `edges`. Lanes never share groups.
+  const renderTransitionEdges = useMemo(
+    () => projectContainerTransitionGroups(normalizedTransitionEdges, transitionNodeById),
+    [normalizedTransitionEdges, transitionNodeById],
+  );
 
   const routingGeometryNodes = useRoutingNodeSnapshot(nodes, isDraggingNode);
 
@@ -715,7 +691,7 @@ export function useEditorDisplay({
         ...edge,
         // React Flow's native target reconnect handle re-drags the
         // existing edge instead of creating a second connection.
-        reconnectable: reconnectableTransitionEdgeIds.has(edge.id) ? "target" : false,
+        reconnectable: edge.data?.editorGroupedTransition || reconnectableTransitionEdgeIds.has(edge.id) ? "target" : false,
         data: {
           ...(edge.data || {}),
           ...(compoundAvoidanceByEdgeId.has(edge.id) ? { forceObstacleRouting: true } : {}),
@@ -723,13 +699,22 @@ export function useEditorDisplay({
           // geometry cache instead of subscribing to useNodes().
           routingNodes: manualRoutingNodes,
           onControlPointsChange: (controlPoints) =>
-            routingHandlers.updateControlPoints(edge.id, controlPoints, "transition"),
+            routingHandlers.updateControlPoints(
+              edge.data?.editorGroupRoutingOwnerId || edge.id,
+              controlPoints,
+              "transition",
+            ),
           controlPointInsertRequest:
             controlPointInsertRequest?.edgeKind === "transition" && controlPointInsertRequest?.edgeId === edge.id
               ? controlPointInsertRequest
               : null,
           onControlPointContextMenu: (event, pointId) =>
-            routingHandlers.openControlPointContextMenu(event, edge.id, pointId, "transition"),
+            routingHandlers.openControlPointContextMenu(
+              event,
+              edge.data?.editorGroupRoutingOwnerId || edge.id,
+              pointId,
+              "transition",
+            ),
           onOpenTransitionBadge: (section) => routingHandlers.openTransitionBadge(edge, section),
           onHoverTransitionBadge: (hovered, event) =>
             routingHandlers.hoverTransitionBadge(hovered ? edge.id : null, event),
