@@ -164,6 +164,7 @@ export default function EditorCanvas({
   isOverTrash,
   handleNodesChange,
   handleVisibleEdgesChange,
+  onBeforeDelete,
   onSelectionChange,
   onConnect,
   handleConnectStart,
@@ -791,6 +792,7 @@ export default function EditorCanvas({
               // ordinary large-graph culling after that one initial fit.
               onlyRenderVisibleElements={useViewportCulling && (!canvasPlacement.fitOptions || canvasPlacementReady)}
               onNodesChange={handleFlowNodesChange}
+              onBeforeDelete={onBeforeDelete}
               onEdgesChange={handleVisibleEdgesChange}
               onSelectionChange={onSelectionChange}
               onConnect={onConnect}

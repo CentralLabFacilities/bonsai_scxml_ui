@@ -12741,3 +12741,66 @@ dialog.transition-group-dialog-overlay {
 .transition-tree .transition-inspector-edit:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
 
 .transition-tree-unresolved { color: var(--text-secondary, #94a3b8); font-size: 12px; overflow-wrap: anywhere; }
+
+/* Centered native confirmation dialog, matching the editor's unsaved-changes window.
+   CreationDialog is full-screen for creation overlays; override that geometry here. */
+dialog.container-delete-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: min(480px, calc(100vw - 32px));
+  height: fit-content;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 22px;
+  overflow: auto;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  background: #0f172a;
+  color: #e2e8f0;
+  box-shadow: 0 22px 55px rgba(0, 0, 0, 0.55);
+}
+dialog.container-delete-dialog-overlay::backdrop {
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(2px);
+}
+.container-delete-dialog {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+}
+.container-delete-dialog h2 {
+  margin: 0;
+  color: #f8fafc;
+  font-size: 17px;
+}
+.container-delete-dialog p {
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.container-delete-options {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+.container-delete-option {
+  border: 1px solid #475569;
+  border-radius: 7px;
+  padding: 8px 14px;
+  background: #1e293b;
+  color: #e2e8f0;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.container-delete-option.destructive { color: #fca5a5; }
+.container-delete-option:hover:not(:disabled) { border-color: #94a3b8; }
+.container-delete-option:focus-visible { outline: 2px solid #38bdf8; outline-offset: 3px; }
+.container-delete-option:disabled { opacity: 0.45; cursor: not-allowed; }

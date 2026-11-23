@@ -1,12 +1,92 @@
+/**
+ * Prune deleted states from real and legacy shared transition edges.
+ * A shared exit is one edge with multiple logical source records; removing
+ * one source must not delete surviving members. Boundary helpers are rebuilt
+ * by the caller after this purely semantic pruning step.
+ */
+export function pruneTransitionEdgesForDeletedStates(edges, removedStateIds) {
+  const removed = removedStateIds instanceof Set ? removedStateIds : new Set(removedStateIds || []);
+  if (!removed.size) return edges;
+  return (edges || []).flatMap((edge) => {
+    const data = edge.data || {};
+    const targetIds = [edge.target, data.boundaryOriginalTarget, data.compoundOriginalTarget, data.parallelOriginalTarget];
+    if (targetIds.some((id) => id && removed.has(id))) return [];
+
+    const sources = Array.isArray(data.boundaryOriginalSources) ? data.boundaryOriginalSources : [];
+    if (sources.length) {
+      const sourceIdOf = (entry) => entry?.sourceId || entry?.nodeId || entry?.id;
+      const survivors = sources.filter((entry) => !removed.has(sourceIdOf(entry)));
+      if (!survivors.length) return [];
+      const staleSingleSource = [
+        edge.source,
+        data.boundaryOriginalSource,
+        data.compoundOriginalSource,
+        data.parallelOriginalSource,
+      ].some((id) => id && removed.has(id));
+      if (survivors.length === sources.length && !staleSingleSource) return [edge];
+
+      const primary = survivors[0];
+      const primaryId = sourceIdOf(primary);
+      const primaryHandle = primary?.sourceHandle || primary?.handle || edge.sourceHandle;
+      const nextData = { ...data, boundaryOriginalSources: survivors };
+      [
+        "boundaryOriginalSource", "boundaryOriginalSourceHandle", "boundaryExitId",
+        "compoundOriginalSource", "compoundOriginalSourceHandle", "compoundExitId",
+        "parallelOriginalSource", "parallelOriginalSourceHandle", "parallelExitId",
+      ].forEach((key) => delete nextData[key]);
+      return [{
+        ...edge,
+        source: primaryId,
+        sourceHandle: primaryHandle,
+        data: nextData,
+      }];
+    }
+    const logicalSource = data.boundaryOriginalSource || data.compoundOriginalSource || data.parallelOriginalSource || edge.source;
+    return removed.has(logicalSource) || removed.has(edge.source) ? [] : [edge];
+  });
+}
+
 /** Strip transition-specific data referencing removed states, retaining declared exit tokens. */
 export function cleanEventsForDeletedStates(events, removedNodeIds) {
   return (events || []).flatMap((event) => {
-    if (removedNodeIds.has(event?.sourceNodeId)) return [];
-    if (!removedNodeIds.has(event?.target)) return [event];
-    if (event.editorImportedSynthetic || event.editorBoundarySynthetic) return [];
+    const originalSources = Array.isArray(event?.sourceNodeIds) ? event.sourceNodeIds : null;
+    const indexedSources = originalSources?.map((id, index) => ({ id, index })) || [];
+    const survivingIndexedSources = indexedSources.filter(({ id }) => !removedNodeIds.has(id));
+    const originalMembers = Array.isArray(event?.transitionMembers) ? event.transitionMembers : null;
+    const survivingMembers = originalMembers?.filter((member) =>
+      !removedNodeIds.has(member?.sourceId || member?.sourceNodeId || member?.nodeId || member?.id),
+    );
+    if (originalSources?.length && !survivingIndexedSources.length) return [];
+    if (originalMembers?.length && !survivingMembers.length) return [];
+    if (removedNodeIds.has(event?.sourceNodeId) && !survivingIndexedSources.length && !survivingMembers?.length) return [];
+
+    const sourcesChanged = originalSources && survivingIndexedSources.length !== originalSources.length;
+    const membersChanged = originalMembers && survivingMembers.length !== originalMembers.length;
+    const replacement = survivingIndexedSources[0];
+    const replacementMember = survivingMembers?.[0];
+    const retainedEvent = sourcesChanged || membersChanged || removedNodeIds.has(event?.sourceNodeId)
+      ? {
+          ...event,
+          ...(sourcesChanged ? {
+            sourceNodeIds: survivingIndexedSources.map(({ id }) => id),
+            ...(Array.isArray(event.transitionHandleIds) && event.transitionHandleIds.length === originalSources.length
+              ? { transitionHandleIds: survivingIndexedSources.map(({ index }) => event.transitionHandleIds[index]) }
+              : {}),
+          } : {}),
+          ...(membersChanged ? { transitionMembers: survivingMembers } : {}),
+          ...(removedNodeIds.has(event?.sourceNodeId) ? {
+            sourceNodeId: replacement?.id || replacementMember?.sourceId || replacementMember?.sourceNodeId,
+            ...(replacement && Array.isArray(event.transitionHandleIds)
+              ? { transitionHandleId: event.transitionHandleIds[replacement.index] }
+              : replacementMember?.sourceHandle ? { transitionHandleId: replacementMember.sourceHandle } : {}),
+          } : {}),
+        }
+      : event;
+    if (!removedNodeIds.has(event?.target)) return [retainedEvent];
+    if (retainedEvent.editorImportedSynthetic || retainedEvent.editorBoundarySynthetic) return [];
     return [
       {
-        ...event,
+        ...retainedEvent,
         target: null,
         cond: "",
         assignments: [],

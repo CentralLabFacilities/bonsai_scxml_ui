@@ -13,14 +13,307 @@ import {
   PARALLEL_NODE_GAP,
   getCompoundExitGutterWidth,
   getNodeId,
+  getTransitionTargetHandleForNode,
   orderNodesParentsFirst,
   resolveNodeCollisionsAndRefit,
 } from "../../utils/editorGeometry";
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
+import { getLogicalEdgeSourceId } from "../../utils/transitionSemantics.js";
+import { cleanEventsForDeletedStates, pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion.js";
+import { isBoundaryTransitionFragment } from "../../utils/transitionVisualOwnership.js";
 import { getOverviewLayoutNodeSize } from "../../utils/layoutUtils";
 import { reorderParallelLaneIds } from "../../utils/parallelLaneOrder.js";
 
 const MIN_PARALLEL_LANE_HEIGHT = 90;
+
+const hasOwnedNonEventConfiguration = (node) =>
+  ["onEntry", "onExit", "params", "inSlots", "outSlots", "inheritedSlots"].some(
+    (key) => Array.isArray(node?.data?.[key]) && node.data[key].length > 0,
+  );
+
+const hasOwnedStateConfiguration = (node) =>
+  hasOwnedNonEventConfiguration(node) || (node?.data?.events || []).some((event) =>
+    event && !event.editorBoundarySynthetic && !event.editorImportedSynthetic &&
+    !(event.sourceNodeId && event.transitionHandleId),
+  );
+
+/**
+ * The editor's ParallelLane is the visual representation of one SCXML branch.
+ * A branch can already have an auto-created Compound with the SAME SCXML ID,
+ * or an imported atomic skill with that ID. In these cases keeping both as
+ * Compounds would serialize two states with the same identity. Reuse the
+ * semantic child instead; otherwise convert the lane itself to a Compound.
+ */
+const scxmlNodeName = (node) => String(
+  node?.data?.fullSkillName || node?.data?.scxmlStateId || node?.data?.label || node?.id || "",
+).trim();
+
+const getParallelUnwrapPlan = (nodes, parallelId) => {
+  const parallel = nodes.find((node) => node.id === parallelId && node.type === "parallel");
+  if (!parallel) return null;
+  const lanes = nodes
+    .filter((node) => node.type === "parallelLane" && node.parentId === parallelId)
+    .sort((a, b) => Number(a.position?.y || 0) - Number(b.position?.y || 0));
+  const promotedByLane = new Map();
+  const aliases = new Map();
+  for (const lane of lanes) {
+    const children = nodes.filter((node) => node.parentId === lane.id &&
+      !node.data?.isSkillClone && !node.data?.isStateClone && !node.data?.isSlotClone);
+    // Rust flattens a single, same-named child of a ParallelLane. Keep that
+    // exact state instead of materializing a duplicate ID in the output.
+    const sameNamedChild = children.length === 1 &&
+      scxmlNodeName(children[0]) === scxmlNodeName(lane) && children[0].type !== "parallelLane"
+      ? children[0] : null;
+    promotedByLane.set(lane.id, sameNamedChild || lane);
+    if (sameNamedChild) aliases.set(lane.id, sameNamedChild.id);
+  }
+  return { parallel, lanes, promotedByLane, aliases };
+};
+
+const isSemanticTransitionEdge = (edge) =>
+  !isBoundaryTransitionFragment(edge) && !edge.data?.parallelEntryEdge &&
+  !edge.data?.compoundInitialEdge && !edge.data?.editorVisualProjection;
+
+const edgeSourceIds = (edge) => {
+  const sources = Array.isArray(edge.data?.boundaryOriginalSources)
+    ? edge.data.boundaryOriginalSources.map((source) => source?.sourceId || source?.nodeId || source?.id)
+    : [];
+  return sources.length > 0 ? sources : [getLogicalEdgeSourceId(edge)];
+};
+
+/**
+ * Only the Parallel itself disappears semantically; each lane continues as
+ * a Compound or as its already-existing same-named SCXML child. An incoming
+ * transition targeting the removed Parallel may be deleted, but a skill's
+ * outgoing transition must not be mistaken for a Parallel-owned transition.
+ */
+export function getParallelUnwrapRestriction(nodes = [], edges = [], parallelId) {
+  const plan = getParallelUnwrapPlan(nodes, parallelId);
+  if (!plan) return "The parallel no longer exists.";
+  const { parallel, lanes, aliases } = plan;
+  if (!lanes.length) return "The parallel has no lanes to keep.";
+  if (nodes.some((node) => node.parentId === parallelId && node.type !== "parallelLane")) {
+    return "The parallel has a direct child outside its structural lanes.";
+  }
+  if (hasOwnedStateConfiguration(parallel)) {
+    return "The parallel has its own entry/exit actions, configuration or event handlers.";
+  }
+  // A flattened lane and its one same-named child are one semantic state.
+  // Do not discard any configuration attached only to the lane frame.
+  if (lanes.some((lane) => aliases.has(lane.id) && hasOwnedNonEventConfiguration(lane))) {
+    return "A lane has entry/exit actions or slot configuration that cannot be transferred to its existing child.";
+  }
+  // A direct transition FROM the Parallel is different from a transition
+  // owned by a skill inside a lane. The former cannot survive removing its
+  // source; refuse rather than silently deleting it. Self-targeting routes
+  // are incoming to the removed Parallel and may be dropped.
+  const directOutgoing = edges.some((edge) => isSemanticTransitionEdge(edge) &&
+    edgeSourceIds(edge).includes(parallelId) &&
+    ![edge.target, edge.data?.boundaryOriginalTarget, edge.data?.compoundOriginalTarget,
+      edge.data?.parallelOriginalTarget].includes(parallelId));
+  if (directOutgoing) {
+    return "The parallel itself owns an outgoing transition; only incoming transitions can be removed automatically.";
+  }
+  return null;
+}
+
+const remapEventStateIds = (event, aliases) => {
+  if (!event || !aliases.size) return event;
+  const replace = (id) => aliases.get(id) || id;
+  const members = Array.isArray(event.transitionMembers)
+    ? event.transitionMembers.map((member) => {
+        if (!member || ![member.sourceId, member.sourceNodeId, member.nodeId].some((id) => aliases.has(id))) {
+          return member;
+        }
+        return {
+          ...member,
+          ...(member.sourceId != null ? { sourceId: replace(member.sourceId) } : {}),
+          ...(member.sourceNodeId != null ? { sourceNodeId: replace(member.sourceNodeId) } : {}),
+          ...(member.nodeId != null ? { nodeId: replace(member.nodeId) } : {}),
+        };
+      }) : null;
+  const changed = [event.target, event.sourceNodeId].some((id) => aliases.has(id)) ||
+    (event.sourceNodeIds || []).some((id) => aliases.has(id)) ||
+    (members && members.some((member, index) => member !== event.transitionMembers[index]));
+  if (!changed) return event;
+  return {
+    ...event,
+    ...(event.target ? { target: replace(event.target) } : {}),
+    ...(event.sourceNodeId ? { sourceNodeId: replace(event.sourceNodeId) } : {}),
+    ...(Array.isArray(event.sourceNodeIds) ? {
+      sourceNodeIds: event.sourceNodeIds.map(replace),
+    } : {}),
+    ...(members ? { transitionMembers: members } : {}),
+  };
+};
+
+const remapEdgeStateIds = (edge, aliases, nodeById) => {
+  if (!aliases.size) return edge;
+  const replace = (id) => aliases.get(id) || id;
+  const data = edge.data || {};
+  const originalSources = Array.isArray(data.boundaryOriginalSources)
+    ? data.boundaryOriginalSources.map((source) => {
+        const oldId = source?.sourceId || source?.nodeId || source?.id;
+        if (!aliases.has(oldId)) return source;
+        return {
+          ...source,
+          ...(source.sourceId != null ? { sourceId: replace(oldId) } : {}),
+          ...(source.nodeId != null ? { nodeId: replace(oldId) } : {}),
+          ...(source.id != null ? { id: replace(oldId) } : {}),
+        };
+      })
+    : null;
+  const fields = ["boundaryOriginalSource", "compoundOriginalSource", "parallelOriginalSource",
+    "boundaryOriginalTarget", "compoundOriginalTarget", "parallelOriginalTarget"];
+  const changed = edge.source !== replace(edge.source) || edge.target !== replace(edge.target) ||
+    fields.some((key) => data[key] && replace(data[key]) !== data[key]) ||
+    (originalSources && originalSources.some((entry, index) => entry !== data.boundaryOriginalSources[index]));
+  if (!changed) return edge;
+  const nextData = { ...data };
+  for (const key of fields) {
+    if (nextData[key]) nextData[key] = replace(nextData[key]);
+  }
+  if (originalSources) nextData.boundaryOriginalSources = originalSources;
+  const targetId = replace(edge.target);
+  const targetHandle = targetId !== edge.target && nodeById.has(targetId)
+    ? getTransitionTargetHandleForNode(nodeById.get(targetId)) : edge.targetHandle;
+  return { ...edge, source: replace(edge.source), target: targetId, targetHandle, data: nextData };
+};
+
+/**
+ * Replace a Parallel with its ordered lane Compounds, keeping each lane's
+ * children and their positions. A lane backed by a same-named semantic child
+ * is unwrapped into that child rather than creating duplicate SCXML IDs.
+ * No skill transitions, guards, assignments, edge IDs or control points are
+ * edited; only routes targeting the deleted Parallel are removed.
+ */
+export function unwrapParallelGraph(nodes, edges, parallelId) {
+  if (getParallelUnwrapRestriction(nodes, edges, parallelId)) return null;
+  const { parallel, lanes, promotedByLane, aliases } = getParallelUnwrapPlan(nodes, parallelId);
+  const firstLane = lanes[0];
+  const firstPromotedId = promotedByLane.get(firstLane.id).id;
+  const parent = nodes.find((node) => node.id === parallel.parentId);
+  const parentInitiallyPointsHere = parent?.data?.initialChildId === parallelId ||
+    (!parent?.data?.initialChildId && Boolean(parent?.data?.initialSubState) &&
+      [parallel.id, parallel.data?.fullSkillName, parallel.data?.scxmlStateId, parallel.data?.label]
+        .includes(parent.data.initialSubState));
+  const inheritInitial = Boolean(parallel.data?.isInitial || parentInitiallyPointsHere);
+  const originX = Number(parallel.position?.x || 0);
+  const originY = Number(parallel.position?.y || 0);
+  const laneById = new Map(lanes.map((lane) => [lane.id, lane]));
+  const promotedIds = new Set([...promotedByLane.values()].map((node) => node.id));
+  const removedIds = new Set([parallelId, ...aliases.keys()]);
+
+  const nextNodes = nodes.flatMap((node) => {
+    if (removedIds.has(node.id) ||
+        (node.data?.cloneOfNodeId === parallelId &&
+          (node.data?.isSkillClone || node.data?.isStateClone))) return [];
+    if (aliases.has(node.data?.cloneOfNodeId) &&
+        (node.data?.isSkillClone || node.data?.isStateClone)) {
+      return [{ ...node, data: { ...node.data, cloneOfNodeId: aliases.get(node.data.cloneOfNodeId) } }];
+    }
+    if (node.id === parent?.id && parentInitiallyPointsHere) {
+      const initialNode = nodes.find((candidate) => candidate.id === firstPromotedId);
+      return [{ ...node, data: {
+        ...node.data,
+        initialChildId: firstPromotedId,
+        ...(node.data?.initialSubState != null ? {
+          initialSubState: scxmlNodeName(initialNode),
+        } : {}),
+      } }];
+    }
+    if (!promotedIds.has(node.id)) return [node];
+    const lane = node.type === "parallelLane" ? node : laneById.get(node.parentId);
+    if (!lane) return [node];
+    const { extent: _extent, className, ...rest } = node;
+    const wasAutomaticCompound = node.type === "compound" &&
+      (node.data?.autoParallelLaneCompound || className === "compound-in-lane");
+    const preserveLaneFrame = node.type === "parallelLane" || wasAutomaticCompound;
+    const width = preserveLaneFrame
+      ? (Number(node.width || node.style?.width || lane.style?.width) || 420) : node.width;
+    const height = preserveLaneFrame
+      ? (Number(node.height || node.style?.height || lane.style?.height) || 140) : node.height;
+    const { borderBottom: _borderBottom, ...style } = node.style || {};
+    // A flattened lane and its child represent the same SCXML state. Keep
+    // event descriptors attached to the lane as well as its real edges, while
+    // letting the boundary rebuild regenerate synthetic exit handles.
+    const laneEvents = node.id !== lane.id ? (lane.data?.events || []).filter((event) =>
+      !event.editorBoundarySynthetic && !event.editorImportedSynthetic &&
+      !(event.sourceNodeId && event.transitionHandleId),
+    ) : [];
+    const existingEvents = node.data?.events || [];
+    const migratedEvents = [...existingEvents];
+    for (const event of laneEvents) {
+      if (!migratedEvents.some((candidate) =>
+        candidate.id === event.id && candidate.target === event.target &&
+        candidate.cond === event.cond &&
+        JSON.stringify(candidate.assignments || []) === JSON.stringify(event.assignments || []))) {
+        migratedEvents.push(event);
+      }
+    }
+    const initialChildren = nodes.filter((child) => child.parentId === node.id);
+    const validInitialId = initialChildren.some((child) => child.id === node.data?.initialChildId)
+      ? node.data.initialChildId
+      : initialChildren.find((child) => child.data?.isInitial)?.id || initialChildren[0]?.id || null;
+    return [{
+      ...rest,
+      type: node.type === "parallelLane" ? "compound" : node.type,
+      ...(parallel.parentId ? { parentId: parallel.parentId } : { parentId: undefined }),
+      ...(className && className !== "compound-in-lane" ? { className } : {}),
+      draggable: true,
+      selectable: true,
+      expandParent: false,
+      ...(preserveLaneFrame ? { width, height } : {}),
+      style: preserveLaneFrame ? { ...style, width, height } : style,
+      position: {
+        x: originX + Number(lane.position?.x || 0) + (node.id === lane.id ? 0 : Number(node.position?.x || 0)),
+        y: originY + Number(lane.position?.y || 0) + (node.id === lane.id ? 0 : Number(node.position?.y || 0)),
+      },
+      data: {
+        ...(node.data || {}),
+        ...(node.type === "parallelLane" && !node.data?.fullSkillName
+          ? { fullSkillName: scxmlNodeName(node) } : {}),
+        ...(wasAutomaticCompound ? { autoParallelLaneCompound: false } : {}),
+        ...(migratedEvents.length !== existingEvents.length ? { events: migratedEvents } : {}),
+        ...(node.type === "parallelLane" && validInitialId ? { initialChildId: validInitialId } : {}),
+        isInitial: inheritInitial && node.id === firstPromotedId,
+      },
+    }];
+  });
+
+  // Direct incoming transitions are allowed to disappear with the Parallel.
+  // The existing deletion helpers also clear event fallback targets, so the
+  // Rust exporter cannot resurrect a removed transition on the next sync.
+  const parallelNames = [parallelId, parallel.data?.fullSkillName, parallel.data?.scxmlStateId,
+    parallel.data?.label].filter(Boolean);
+  const survivingNames = new Set(nextNodes.flatMap((node) =>
+    [node.id, node.data?.fullSkillName, node.data?.scxmlStateId, node.data?.label].filter(Boolean)));
+  const deletedReferences = new Set([...removedIds, ...parallelNames.filter((name) => !survivingNames.has(name))]);
+  const nextWithEvents = nextNodes.map((node) => {
+    const oldEvents = node.data?.events;
+    if (!Array.isArray(oldEvents)) return node;
+    const mappedEvents = oldEvents.map((event) => remapEventStateIds(event, aliases));
+    const nextEvents = cleanEventsForDeletedStates(mappedEvents, deletedReferences);
+    return oldEvents.length === nextEvents.length && oldEvents.every((event, index) => event === nextEvents[index])
+      ? node : { ...node, data: { ...node.data, events: nextEvents } };
+  });
+  const survivingById = new Map(nextWithEvents.map((node) => [node.id, node]));
+  const semanticEdges = pruneTransitionEdgesForDeletedStates(
+    edges.filter(isSemanticTransitionEdge).map((edge) => remapEdgeStateIds(edge, aliases, survivingById)),
+    deletedReferences,
+  );
+  const survivingTransitionIds = new Set(semanticEdges.map((edge) => String(edge.id)));
+  const removedTransitionIds = new Set(edges.filter(isSemanticTransitionEdge)
+    .filter((edge) => !survivingTransitionIds.has(String(edge.id))).map((edge) => String(edge.id)));
+  const cleanedOrder = removedTransitionIds.size ? nextWithEvents.map((node) => {
+    const order = node.data?.containerTransitionOrder;
+    if (!Array.isArray(order) || !order.some((id) => removedTransitionIds.has(String(id)))) return node;
+    return { ...node, data: { ...node.data,
+      containerTransitionOrder: order.filter((id) => !removedTransitionIds.has(String(id))),
+    } };
+  }) : nextWithEvents;
+  return rebuildBoundaryTransitions(orderNodesParentsFirst(cleanedOrder), semanticEdges);
+}
 
 const getParallelLanes = (allNodes, parallelId) =>
   (allNodes || [])
@@ -38,27 +331,6 @@ const makeUniqueLaneName = (requestedName, siblingNames, fallbackName) => {
     suffix += 1;
   }
   return `${baseName}_${suffix}`;
-};
-
-const collectDescendantIds = (allNodes, rootId) => {
-  const childrenByParent = new Map();
-  (allNodes || []).forEach((node) => {
-    if (!node.parentId) return;
-    if (!childrenByParent.has(node.parentId)) {
-      childrenByParent.set(node.parentId, []);
-    }
-    childrenByParent.get(node.parentId).push(node.id);
-  });
-
-  const result = new Set();
-  const stack = [rootId];
-  while (stack.length > 0) {
-    const nodeId = stack.pop();
-    if (!nodeId || result.has(nodeId)) continue;
-    result.add(nodeId);
-    (childrenByParent.get(nodeId) || []).forEach((childId) => stack.push(childId));
-  }
-  return result;
 };
 
 const reflowParallelLanes = (allNodes, parallelId, orderedLaneIds = null) => {
@@ -193,6 +465,7 @@ export function useContainerCreation({
   syncInsertedEditorStatesAfterCommit,
   syncWrappedContainerAfterCommit,
   syncEditorStateAfterCommit,
+  requestDeleteNodes,
 }) {
   // Adopt only the largest sibling group; ties retain first-seen ordering.
   const selectedNodes = useDerivedGraphSnapshot(
@@ -306,61 +579,81 @@ export function useContainerCreation({
     [setNodes, syncEditorStateAfterCommit, updateNodeInternals],
   );
 
+  // Lane deletion goes through the same confirmation and semantic deletion
+  // transaction as the canvas keyboard, context menu and trash actions.
   const handleDeleteParallelLane = useCallback(
     (parallelId, laneId) => {
-      if (!parallelId || !laneId) return;
-
-      const lanes = getParallelLanes(nodes, parallelId);
-      if (lanes.length <= 1) return;
-
-      const removedIds = collectDescendantIds(nodes, laneId);
-      const nextNodesWithoutLane = nodes
-        .filter((node) => !removedIds.has(node.id))
-        .map((node) => {
-          if (!Array.isArray(node.data?.events)) return node;
-          const nextEvents = node.data.events.filter((event) => {
-            const sourceIds = [event?.sourceNodeId, ...(Array.isArray(event?.sourceNodeIds) ? event.sourceNodeIds : [])]
-              .filter(Boolean)
-              .map(String);
-            return !sourceIds.some((sourceId) => removedIds.has(sourceId));
-          });
-          if (nextEvents.length === node.data.events.length) return node;
-          return {
-            ...node,
-            data: {
-              ...(node.data || {}),
-              events: nextEvents,
-            },
-          };
-        });
-      const reflowedNodes = reflowParallelLanes(nextNodesWithoutLane, parallelId);
-      const filteredEdges = edges.filter((edge) => {
-        const referencedNodeIds = [
-          edge.source,
-          edge.target,
-          edge.data?.boundaryOriginalSource,
-          edge.data?.compoundOriginalSource,
-          edge.data?.parallelOriginalSource,
-          edge.data?.boundaryOriginalTarget,
-          edge.data?.compoundOriginalTarget,
-          edge.data?.parallelOriginalTarget,
-          ...(Array.isArray(edge.data?.boundaryOriginalSources)
-            ? edge.data.boundaryOriginalSources.map((entry) => entry?.sourceId)
-            : []),
-        ]
-          .filter(Boolean)
-          .map(String);
-
-        return !referencedNodeIds.some((nodeId) => removedIds.has(nodeId));
-      });
-      const rebuilt = rebuildBoundaryTransitions(reflowedNodes, filteredEdges);
-
-      updateGraph(() => ({ nodes: rebuilt.nodes, edges: rebuilt.edges }));
-      window.requestAnimationFrame(() => updateNodeInternals?.(parallelId));
-      void syncEditorStateAfterCommit?.();
+      if (!parallelId || !laneId || getParallelLanes(nodes, parallelId).length <= 1) return;
+      requestDeleteNodes?.([laneId]);
     },
-    [edges, nodes, updateGraph, syncEditorStateAfterCommit, updateNodeInternals],
+    [nodes, requestDeleteNodes],
   );
+
+  // Only the structural wrapper is removed; child states keep their IDs,
+  // positions in the document, transition records, and nested descendants.
+  // Callers must block unwrap when the compound owns its own SCXML routes.
+  const handleUnwrapCompound = useCallback((compoundId) => {
+    const compound = nodes.find((node) => node.id === compoundId && node.type === "compound");
+    if (!compound) return false;
+
+    updateGraph(({ nodes: liveNodes, edges: liveEdges }) => {
+      const liveCompound = liveNodes.find((node) => node.id === compoundId && node.type === "compound");
+      if (!liveCompound) return { nodes: liveNodes, edges: liveEdges };
+      const x = Number(liveCompound.position?.x || 0);
+      const y = Number(liveCompound.position?.y || 0);
+      const newParentId = liveCompound.parentId;
+      const directChildren = liveNodes.filter((node) => node.parentId === compoundId);
+      const childInitialId = directChildren.some((node) => node.id === liveCompound.data?.initialChildId)
+        ? liveCompound.data.initialChildId
+        : directChildren.find((node) => node.data?.isInitial)?.id || directChildren[0]?.id || null;
+      const withoutWrapper = liveNodes.flatMap((node) => {
+        if (node.id === compoundId) return [];
+        if (node.id === newParentId && node.data?.initialChildId === compoundId) {
+          return [{ ...node, data: { ...node.data, initialChildId: liveCompound.data?.isInitial ? childInitialId : null } }];
+        }
+        if (node.parentId !== compoundId) return [node];
+        const { extent: _extent, ...rest } = node;
+        return [{
+          ...rest,
+          ...(newParentId ? { parentId: newParentId } : { parentId: undefined }),
+          position: {
+            x: Number(node.position?.x || 0) + x,
+            y: Number(node.position?.y || 0) + y,
+          },
+          expandParent: false,
+          data: {
+            ...(node.data || {}),
+            // The child was initial only *inside* the wrapper. It must
+            // not become another root/parent initial unless the wrapper
+            // itself was the initial child at the outer scope.
+            isInitial: Boolean(liveCompound.data?.isInitial && node.id === childInitialId),
+          },
+        }];
+      });
+      // Only projection fragments are tied to the removed border. Real
+      // transitions retain their source/target IDs and are reconstructed.
+      const semanticEdges = liveEdges.filter((edge) =>
+        !edge.data?.compoundInitialEdge && !edge.data?.parallelEntryEdge &&
+        !edge.data?.boundaryInternalEdge && !edge.data?.compoundInternalEdge &&
+        !edge.data?.parallelInternalEdge &&
+        !String(edge.id || "").startsWith("edge-internal-boundary-"),
+      );
+      const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(withoutWrapper), semanticEdges);
+      return { nodes: rebuilt.nodes, edges: rebuilt.edges };
+    });
+    void syncEditorStateAfterCommit?.();
+    return true;
+  }, [nodes, updateGraph, syncEditorStateAfterCommit]);
+
+  const handleUnwrapParallel = useCallback((parallelId) => {
+    if (getParallelUnwrapRestriction(nodes, edges, parallelId)) return false;
+    updateGraph(({ nodes: liveNodes, edges: liveEdges }) => {
+      const flattened = unwrapParallelGraph(liveNodes, liveEdges, parallelId);
+      return flattened || { nodes: liveNodes, edges: liveEdges };
+    });
+    void syncEditorStateAfterCommit?.();
+    return true;
+  }, [nodes, edges, updateGraph, syncEditorStateAfterCommit]);
 
   const handleCreateEmptyCompound = (pos) => {
     const compoundId = getNodeId();
@@ -789,6 +1082,8 @@ export function useContainerCreation({
     handleRenameParallelLane,
     handleMoveParallelLane,
     handleDeleteParallelLane,
+    handleUnwrapCompound,
+    handleUnwrapParallel,
     handleCreateEmptyParallel,
     handleCreateCompoundFromSelected,
     handleCreateParallelFromSelected,

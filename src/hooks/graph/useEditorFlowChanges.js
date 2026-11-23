@@ -9,7 +9,7 @@ import {
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
 import { canonicalizeVisibleEdgeChanges, projectContainerTransitionGroups } from "../../utils/transitionVisualOwnership.js";
 import { isWildcardTransitionEvent } from "../../utils/transitionEvents";
-import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions } from "../../utils/transitionDeletion";
+import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions, pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion";
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
 import { createEditorNodeIndex, getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath, preserveSlotsAfterSkillDeletion, preserveSlotsAfterBindingRemoval } from "../../utils/editorGraph";
 import { PARALLEL_BOTTOM_PADDING, PARALLEL_HEADER_HEIGHT } from "../../utils/editorGeometry";
@@ -252,24 +252,20 @@ export function useEditorFlowChanges({
                 });
               });
             }
-            const nextEdges = liveEdges.filter((edge) => {
-              const sources = [
-                edge.source,
-                edge.target,
-                edge.data?.boundaryOriginalSource,
-                edge.data?.compoundOriginalSource,
-                edge.data?.parallelOriginalSource,
-                edge.data?.boundaryOriginalTarget,
-                edge.data?.compoundOriginalTarget,
-                edge.data?.parallelOriginalTarget,
-                ...(edge.data?.boundaryOriginalSources || []).map(
-                  (source) => source?.sourceId || source?.nodeId || source?.id,
-                ),
-              ];
-              return !sources.some((id) => removedNodeIds.has(id));
-            });
-            return { nodes: nextNodes, edges: nextEdges, manualSlots: retainedSlots };
+            // Prune only the deleted source of a legacy shared exit; do not
+            // discard the surviving transition merely because its first
+            // source was removed. Normal edges still disappear as expected.
+            const nextEdges = pruneTransitionEdgesForDeletedStates(liveEdges, removedNodeIds);
+            // Rebuild helpers against the surviving topology so a removed
+            // compound/lane cannot leave dangling border points. This is a
+            // structural commit, never a pointer-move hot path.
+            const rebuilt = rebuildBoundaryTransitions(nextNodes, nextEdges);
+            return { nodes: rebuilt.nodes, edges: rebuilt.edges, manualSlots: retainedSlots };
           });
+
+          if (affectedParallelIds.size > 0) {
+            requestAnimationFrame(() => affectedParallelIds.forEach((parallelId) => updateNodeInternals?.(parallelId)));
+          }
 
           if (removedNodeIds.size > 0) {
             // React Flow may report only a removed parent while its

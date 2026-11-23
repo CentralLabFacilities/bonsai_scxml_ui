@@ -17,6 +17,7 @@ export function CreationDialog({
   busy = false,
   initialFocusRef,
   selectInitialFocus = false,
+  dismissOnBackdrop = true,
 }) {
   const dialogRef = useRef(null);
 
@@ -74,7 +75,7 @@ export function CreationDialog({
       }}
       onClick={(event) => {
         event.stopPropagation();
-        if (event.target === event.currentTarget) cancel();
+        if (dismissOnBackdrop && event.target === event.currentTarget) cancel();
       }}
       onKeyDown={(event) => {
         // Portalled dialogs must also isolate window-level canvas shortcuts.
@@ -116,6 +117,93 @@ export function CreationDialog({
       {children}
     </dialog>,
     document.body,
+  );
+}
+
+/** Native, centered confirmation window shared by all container deletion paths. */
+function ContainerDeletionDialog({ request, onResolve }) {
+  const titleId = useId();
+  const descriptionId = useId();
+  const cancelRef = useRef(null);
+  const buttonsRef = useRef([]);
+  const options = request.kind === "compound" || request.kind === "parallel"
+    ? [
+        { id: "cancel", label: "Cancel" },
+        { id: "unwrap", label: "Keep children", disabled: !request.canUnwrap },
+        { id: "delete", label: "Delete all", destructive: true },
+      ]
+    : [
+        { id: "cancel", label: "Cancel" },
+        { id: "delete", label: request.kind === "lane" ? "Delete lane" : "Delete selected", destructive: true },
+      ];
+
+  const moveFocus = (direction) => {
+    const focusedIndex = buttonsRef.current.indexOf(document.activeElement);
+    let next = focusedIndex >= 0 ? focusedIndex : 0;
+    for (let i = 0; i < options.length; i += 1) {
+      next = (next + direction + options.length) % options.length;
+      if (!options[next].disabled) {
+        buttonsRef.current[next]?.focus();
+        break;
+      }
+    }
+  };
+
+  return (
+    <CreationDialog
+      className="container-delete-dialog-overlay"
+      labelledBy={titleId}
+      describedBy={descriptionId}
+      initialFocusRef={cancelRef}
+      dismissOnBackdrop={false}
+      onCancel={() => onResolve("cancel")}
+    >
+      <div className="container-delete-dialog">
+        <h2 id={titleId}>
+          {request.kind === "compound" ? "Remove compound?" : request.kind === "parallel" ? "Remove parallel?" :
+            request.kind === "lane" ? "Delete parallel lane?" : "Delete container selection?"}
+        </h2>
+        <p id={descriptionId}>
+          <strong>{request.label}</strong>
+          {request.descendantCount > 0 && ` contains ${request.descendantCount} descendant state${request.descendantCount === 1 ? "" : "s"}.`}
+          {request.kind === "compound"
+            ? " Keep the child states or delete the compound and everything inside it."
+            : request.kind === "parallel"
+              ? " Keep the lane states outside the parallel (reusing existing compounds where possible), or delete everything. Parallel execution ends, and incoming transitions to the parallel are removed."
+            : " This also deletes all contained states and their transitions."}
+        </p>
+        {(request.kind === "compound" || request.kind === "parallel") && !request.canUnwrap && (
+          <InlineFeedback tone="warning">
+            {request.unwrapReason ||
+              "Keeping children is unavailable because this container has its own transitions, entry/exit actions, or state configuration."}
+          </InlineFeedback>
+        )}
+        <div
+          className="container-delete-options"
+          role="group"
+          aria-label="Deletion choices"
+          onKeyDown={(event) => {
+            if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            moveFocus(["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1);
+          }}
+        >
+          {options.map((option, index) => (
+            <button
+              key={option.id}
+              type="button"
+              ref={(element) => { buttonsRef.current[index] = element; if (index === 0) cancelRef.current = element; }}
+              disabled={option.disabled}
+              className={`container-delete-option${option.destructive ? " destructive" : ""}`}
+              onClick={() => onResolve(option.id)}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </CreationDialog>
   );
 }
 
@@ -419,6 +507,7 @@ export default function EditorOverlays({
   condition,
   slots,
   transitionGroup = null,
+  containerDeletion = null,
   slotRename = null,
   documentGuard = null,
   runtimeCommander = null,
@@ -470,6 +559,7 @@ export default function EditorOverlays({
       )}
 
       {transitionGroup && <TransitionGroupDialog key={transitionGroup.dialogKey} group={transitionGroup} />}
+      {containerDeletion && <ContainerDeletionDialog key={containerDeletion.request.token} {...containerDeletion} />}
 
       <Suspense fallback={null}>
         {runtimeCommander && <RuntimeCommander {...runtimeCommander} />}

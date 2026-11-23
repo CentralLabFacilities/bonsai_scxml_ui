@@ -379,8 +379,15 @@ export function useEditorContextMenu({
           });
         }
 
+        const includesContainer = nodes.some((node) =>
+          removalIds.has(node.id) && ["compound", "parallel", "parallelLane"].includes(node.type),
+        );
         handleNodesChange([...removalIds].map((id) => ({ id, type: "remove" })));
-        setSelectedNodeId((current) => (current && removalIds.has(current) ? null : current));
+        // Container deletion is pending confirmation. Cancelling must not
+        // clear the current Details selection or mutate the editor state.
+        if (!includesContainer) {
+          setSelectedNodeId((current) => (current && removalIds.has(current) ? null : current));
+        }
       } else if (type === "open-transition" && contextEdgeId) {
         const edge = edges.find((candidate) => candidate.id === contextEdgeId);
         if (edge) onEdgeDoubleClick(null, edge);

@@ -45,7 +45,7 @@ import { useSkillLibraryView } from "./hooks/library/useSkillLibraryView";
 import { useNodeDrag } from "./hooks/interaction/useNodeDrag";
 import { useSubStateMachines } from "./hooks/document/useSubStateMachines";
 import { useTransitionGraph } from "./hooks/graph/useTransitionGraph";
-import { useContainerCreation } from "./hooks/graph/useContainerCreation";
+import { useContainerCreation, getParallelUnwrapRestriction } from "./hooks/graph/useContainerCreation";
 import { useEditorGraphState } from "./hooks/graph/useEditorGraphState";
 import { useEditorGraphMaintenance } from "./hooks/graph/useEditorGraphMaintenance";
 import { useEditorPresentationGraph } from "./hooks/graph/useEditorPresentationGraph";
@@ -113,6 +113,14 @@ function AppContent() {
   // Container resizing updates frame geometry continuously but defers
   // expensive transition routing until the completed layout is committed.
   const [resizingContainerId, setResizingContainerId] = useState(null);
+  const [pendingContainerDeletion, setPendingContainerDeletion] = useState(null);
+  const pendingContainerDeletionRef = useRef(null);
+  const deletionRequestSequenceRef = useRef(0);
+  // Drag, lane-inspector and keyboard handlers are initialized at different
+  // points in App; the stable bridge routes all of them through one policy.
+  const deletionRequestRef = useRef(null);
+  const deletionGraphRef = useRef({ nodes: [], edges: [] });
+  const requestNodeDeletion = useCallback((ids) => deletionRequestRef.current?.(ids), []);
   const [transitionGroupRequest, setTransitionGroupRequest] = useState(null);
   const [selectedTransitionGroupRequest, setSelectedTransitionGroupRequest] = useState(null);
   const clearTransitionGroupSelection = useCallback(() => setSelectedTransitionGroupRequest(null), []);
@@ -653,7 +661,7 @@ function AppContent() {
     // The handler is declared below because the visible graph projection
     // depends on the drag hook. It is only invoked after initialization,
     // when a user drops a node onto the trash.
-    requestDeleteNodes: (ids) => handleNodesChange(ids.map((id) => ({ id, type: "remove" }))),
+    requestDeleteNodes: requestNodeDeletion,
     onParallelSkillConflict: (message) =>
       notify({ tone: "danger", message, id: "parallel-lane-duplicate", duration: 2300 }),
   });
@@ -791,6 +799,8 @@ function AppContent() {
     handleRenameParallelLane,
     handleMoveParallelLane,
     handleDeleteParallelLane,
+    handleUnwrapCompound,
+    handleUnwrapParallel,
     handleCreateEmptyParallel,
     handleCreateCompoundFromSelected,
     handleCreateParallelFromSelected,
@@ -807,6 +817,7 @@ function AppContent() {
     syncInsertedEditorStatesAfterCommit: rustWorkflowDocument.syncInsertedEditorStatesAfterCommit,
     syncWrappedContainerAfterCommit: rustWorkflowDocument.syncWrappedContainerAfterCommit,
     syncEditorStateAfterCommit: rustWorkflowDocument.syncEditorStateAfterCommit,
+    requestDeleteNodes: requestNodeDeletion,
   });
 
   const {
@@ -1445,6 +1456,180 @@ function AppContent() {
     onOpenTransitionGroup: openTransitionGroup,
   });
 
+  // Snapshot references avoid replacing React Flow callbacks on every
+  // pointer movement while the node and edge arrays are changing.
+  deletionGraphRef.current = { nodes, edges };
+
+  // Every deletion gesture uses one decision and one semantic commit.
+  // A plain skill deletion still takes the existing fast path.
+  const requestContainerAwareDeletion = useCallback((ids) => {
+    const snapshot = getDocumentSnapshot?.() || deletionGraphRef.current;
+    const currentNodes = snapshot.nodes || deletionGraphRef.current.nodes;
+    const currentEdges = snapshot.edges || deletionGraphRef.current.edges;
+    const byId = new Map(currentNodes.map((node) => [node.id, node]));
+    const requested = [...new Set((ids || []).map(String))].filter((id) => byId.has(id));
+    if (!requested.length || pendingContainerDeletionRef.current) return;
+    const requestedSet = new Set(requested);
+    const roots = requested.filter((id) => {
+      let parentId = byId.get(id)?.parentId;
+      while (parentId) {
+        if (requestedSet.has(parentId)) return false;
+        parentId = byId.get(parentId)?.parentId;
+      }
+      return true;
+    });
+    const containsContainer = roots.some((id) => ["compound", "parallel", "parallelLane"].includes(byId.get(id)?.type));
+    if (!containsContainer) {
+      handleNodesChange(requested.map((id) => ({ id, type: "remove" })));
+      return;
+    }
+    // Reject a batch that would leave a surviving parallel with zero lanes.
+    // The low-level deletion hook also protects the last lane, but silently
+    // keeping one contradicts the confirmation the user just accepted.
+    const isAncestorRemoved = (id) => {
+      let candidate = id;
+      while (candidate) {
+        if (requestedSet.has(candidate)) return true;
+        candidate = byId.get(candidate)?.parentId;
+      }
+      return false;
+    };
+    const laneGroups = new Map();
+    currentNodes.forEach((node) => {
+      if (node.type !== "parallelLane" || !node.parentId) return;
+      if (!laneGroups.has(node.parentId)) laneGroups.set(node.parentId, []);
+      laneGroups.get(node.parentId).push(node.id);
+    });
+    for (const [parallelId, laneIds] of laneGroups) {
+      if (!isAncestorRemoved(parallelId) && laneIds.every((id) => requestedSet.has(id))) {
+        notify({ tone: "warning", title: "Cannot delete all lanes", message: "A surviving parallel must retain at least one lane." });
+        return;
+      }
+    }
+    const one = roots.length === 1 ? byId.get(roots[0]) : null;
+    const kind = one?.type === "compound" ? "compound" : one?.type === "parallel" ? "parallel" :
+      one?.type === "parallelLane" ? "lane" : "batch";
+    if (one?.type === "parallelLane") {
+      const laneCount = currentNodes.filter((node) => node.type === "parallelLane" && node.parentId === one.parentId).length;
+      if (laneCount <= 1) {
+        notify({ tone: "warning", title: "Cannot delete last lane", message: "A parallel must retain at least one lane." });
+        return;
+      }
+    }
+    const containsDescendant = (nodeId, parentId) => {
+      let parent = byId.get(nodeId)?.parentId;
+      while (parent) {
+        if (parent === parentId) return true;
+        parent = byId.get(parent)?.parentId;
+      }
+      return false;
+    };
+    const descendantCount = one ? currentNodes.filter((node) =>
+      containsDescendant(node.id, one.id) && !(kind === "parallel" && node.type === "parallelLane"),
+    ).length : 0;
+    const ownsDirectRoutes = one?.type === "compound" && currentEdges.some((edge) => {
+      if (edge.data?.boundaryInternalEdge || edge.data?.compoundInternalEdge || edge.data?.parallelInternalEdge) return false;
+      const originalSource = getLogicalEdgeSourceId(edge);
+      const originalTarget = edge.data?.boundaryOriginalTarget || edge.data?.compoundOriginalTarget || edge.data?.parallelOriginalTarget || edge.target;
+      return originalSource === one.id || originalTarget === one.id;
+    });
+    const hasOwnConfiguration = one?.type === "compound" && (
+      ["onEntry", "onExit", "params", "inSlots", "outSlots", "inheritedSlots"].some((key) => (one.data?.[key] || []).length > 0) ||
+      (one.data?.events || []).some((event) => !event?.editorBoundarySynthetic && !event?.editorImportedSynthetic &&
+        !event?.editorDirectParallelEvent && !(event?.sourceNodeId && event?.transitionHandleId))
+    );
+    const parallelRestriction = kind === "parallel"
+      ? getParallelUnwrapRestriction(currentNodes, currentEdges, one.id)
+      : null;
+    const request = {
+      token: ++deletionRequestSequenceRef.current,
+      documentKey: activeTabId,
+      documentGeneration: activeWorkflowTab?.documentGeneration ?? 0,
+      ids: requested,
+      roots,
+      kind,
+      label: one ? (one.data?.fullSkillName || one.data?.label || one.id) : `${roots.length} selected containers/states`,
+      descendantCount,
+      canUnwrap: kind === "compound"
+        ? !one?.data?.autoParallelLaneCompound && !ownsDirectRoutes && !hasOwnConfiguration
+        : kind === "parallel" && !parallelRestriction,
+      unwrapReason: parallelRestriction,
+    };
+    pendingContainerDeletionRef.current = request;
+    setPendingContainerDeletion(request);
+  }, [activeTabId, activeWorkflowTab?.documentGeneration, getDocumentSnapshot, handleNodesChange, notify]);
+  deletionRequestRef.current = requestContainerAwareDeletion;
+
+  const resolveContainerDeletion = useCallback((action) => {
+    const pending = pendingContainerDeletionRef.current;
+    pendingContainerDeletionRef.current = null;
+    setPendingContainerDeletion(null);
+    if (!pending || action === "cancel" || pending.documentKey !== activeTabId ||
+      pending.documentGeneration !== (activeWorkflowTab?.documentGeneration ?? 0)) return;
+    if (action === "unwrap" && pending.canUnwrap && (pending.kind === "compound" || pending.kind === "parallel")) {
+      if (pending.kind === "parallel") {
+        const live = getDocumentSnapshot?.() || deletionGraphRef.current;
+        const restriction = getParallelUnwrapRestriction(live.nodes, live.edges, pending.roots[0]);
+        if (restriction) {
+          notify({ tone: "warning", title: "Cannot keep children", message: restriction });
+          return;
+        }
+      }
+      const succeeded = pending.kind === "compound"
+        ? handleUnwrapCompound(pending.roots[0])
+        : handleUnwrapParallel(pending.roots[0]);
+      if (succeeded) setSelectedNodeId((current) => current === pending.roots[0] ? null : current);
+    } else if (action === "delete") {
+      // Bypass the request handler only *after* an explicit confirmation.
+      handleNodesChange(pending.ids.map((id) => ({ id, type: "remove" })));
+      const removed = new Set(pending.roots);
+      const byId = new Map(deletionGraphRef.current.nodes.map((node) => [node.id, node]));
+      setSelectedNodeId((current) => {
+        let id = current;
+        while (id) {
+          if (removed.has(id)) return null;
+          id = byId.get(id)?.parentId;
+        }
+        return current;
+      });
+      // Reconcile structural lane identities and geometry after the targeted
+      // Rust removal. A lane frame is not always its own SCXML state.
+      void rustWorkflowDocument.syncEditorStateAfterCommit();
+    }
+  }, [activeTabId, activeWorkflowTab?.documentGeneration, getDocumentSnapshot, handleNodesChange,
+      handleUnwrapCompound, handleUnwrapParallel, notify, rustWorkflowDocument.syncEditorStateAfterCommit]);
+
+  const handleContainerAwareNodesChange = useCallback((changes) => {
+    const deletions = changes.filter((change) => change.type === "remove");
+    const currentNodes = getDocumentSnapshot?.()?.nodes || deletionGraphRef.current.nodes;
+    const byId = new Map(currentNodes.map((node) => [node.id, node]));
+    if (deletions.some((change) => ["compound", "parallel", "parallelLane"].includes(byId.get(change.id)?.type))) {
+      // Always require confirmation before a container subtree disappears.
+      requestNodeDeletion(deletions.map((change) => change.id));
+      const otherChanges = changes.filter((change) => change.type !== "remove");
+      if (otherChanges.length) handleNodesChange(otherChanges);
+    } else {
+      handleNodesChange(changes);
+    }
+  }, [getDocumentSnapshot, handleNodesChange, requestNodeDeletion]);
+
+  useEffect(() => {
+    const pending = pendingContainerDeletionRef.current;
+    if (!pending || (pending.documentKey === activeTabId &&
+      pending.documentGeneration === (activeWorkflowTab?.documentGeneration ?? 0))) return;
+    pendingContainerDeletionRef.current = null;
+    setPendingContainerDeletion(null);
+  }, [activeTabId, activeWorkflowTab?.documentGeneration]);
+
+  // React Flow can emit connected edge removals before onNodesChange. Veto
+  // container deletion *before* it mutates either graph collection.
+  const handleBeforeCanvasDelete = useCallback(({ nodes: selectedForDeletion }) => {
+    const deleted = (selectedForDeletion || []).filter(Boolean);
+    if (!deleted.some((node) => ["compound", "parallel", "parallelLane"].includes(node.type))) return true;
+    requestNodeDeletion(deleted.map((node) => node.id));
+    return false;
+  }, [requestNodeDeletion]);
+
   const { handleContextMenuOpen, handleSelectAction } = useEditorContextMenu({
     updateGraph,
     syncEditorStateAfterCommit: rustWorkflowDocument.syncEditorStateAfterCommit,
@@ -1481,7 +1666,7 @@ function AppContent() {
     setIsCreateSlotModalOpen,
     addEmptyStateToContainer,
     handleAddLaneToParallel,
-    handleNodesChange,
+    handleNodesChange: handleContainerAwareNodesChange,
     onEdgeDoubleClick,
     openConditionDrawer,
     handleNavigateCloneSource,
@@ -2588,8 +2773,9 @@ function AppContent() {
               slotConnectionDrag={slotConnectionDrag}
               isDraggingNode={isDraggingNode || Boolean(resizingContainerId)}
               isOverTrash={isOverTrash}
-              handleNodesChange={handleNodesChange}
+              handleNodesChange={handleContainerAwareNodesChange}
               handleVisibleEdgesChange={handleVisibleEdgesChange}
+              onBeforeDelete={handleBeforeCanvasDelete}
               onSelectionChange={handleGraphSelectionChange}
               onConnect={onConnect}
               handleConnectStart={handleConnectStart}
@@ -2799,6 +2985,7 @@ function AppContent() {
             : null
         }
         documentGuard={documentGuard}
+        containerDeletion={pendingContainerDeletion ? { request: pendingContainerDeletion, onResolve: resolveContainerDeletion } : null}
         loading={stateMachineLoading}
         runtimePreparation={runtimePreparation}
         hint={{ isOpen: isHintPageOpen, onClose: () => setIsHintPageOpen(false) }}

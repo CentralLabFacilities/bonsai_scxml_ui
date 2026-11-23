@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { resolveCollisionScope } from "../../utils/nodeCollisions";
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
+import { pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion.js";
 import { createEditorNodeIndex } from "../../utils/editorGraph";
 import {
   findParallelLaneSkillConflicts,
@@ -18,57 +19,10 @@ import {
   orderNodesParentsFirst,
 } from "../../utils/editorGeometry";
 
-// A state moved between parallel regions loses its old incoming/outgoing
-// transitions. Keep multi-source boundary edges for the remaining sources.
+// A moved skill loses its own cross-lane routes, while unrelated sources
+// of a legacy shared exit survive. Node deletion uses the same pruning rule.
 const disconnectCrossLaneTransitions = (edges, stateId) =>
-  edges
-    .map((edge) => {
-      const targetsMovedState =
-        edge.target === stateId ||
-        edge.data?.boundaryOriginalTarget === stateId ||
-        edge.data?.compoundOriginalTarget === stateId ||
-        edge.data?.parallelOriginalTarget === stateId;
-      if (targetsMovedState) return null;
-
-      const logicalSources = Array.isArray(edge.data?.boundaryOriginalSources) ? edge.data.boundaryOriginalSources : [];
-      const remainingSources = logicalSources.filter(
-        (source) => (source?.sourceId || source?.nodeId || source?.id) !== stateId,
-      );
-      const removedSharedSource = remainingSources.length < logicalSources.length;
-
-      if (removedSharedSource && remainingSources.length > 0) {
-        const primary = remainingSources[0];
-        const primaryId = primary?.sourceId || primary?.nodeId || primary?.id;
-        const primaryHandle = primary?.sourceHandle || primary?.handle || "success";
-        const data = {
-          ...(edge.data || {}),
-          boundaryOriginalSources: remainingSources,
-        };
-        [
-          "boundaryOriginalSource",
-          "boundaryOriginalSourceHandle",
-          "boundaryExitId",
-          "compoundOriginalSource",
-          "compoundOriginalSourceHandle",
-          "compoundExitId",
-          "parallelOriginalSource",
-          "parallelOriginalSourceHandle",
-          "parallelExitId",
-        ].forEach((key) => delete data[key]);
-        return {
-          ...edge,
-          source: primaryId,
-          sourceHandle: primaryHandle,
-          label: primaryHandle,
-          data,
-        };
-      }
-
-      // Projected boundary exits are reconstructed from semantic sources.
-      // Do not remove a shared edge when other sources remain.
-      return edge.source === stateId || removedSharedSource ? null : edge;
-    })
-    .filter(Boolean);
+  pruneTransitionEdgesForDeletedStates(edges, new Set([stateId]));
 
 export function useNodeDrag({
   updateGraph,
@@ -336,7 +290,6 @@ export function useNodeDrag({
         // cleanup, slot bindings, parallel lanes, and Rust synchronization.
         // Keeping this path here caused divergent cleanup and stale SCXML.
         requestDeleteNodes?.([node.id]);
-        setSelectedNodeId(null);
         setDraggingNodeId(null);
         setIsDraggingNode(false);
         setIsOverTrash(false);
