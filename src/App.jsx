@@ -658,6 +658,7 @@ function AppContent() {
     syncStatePosition: rustWorkflowDocument.syncStatePosition,
     syncStateEditorPositions: rustWorkflowDocument.syncStateEditorPositions,
     syncSlotsAfterCommit: rustWorkflowDocument.syncSlotsAfterCommit,
+    syncEditorStateAfterCommit: rustWorkflowDocument.syncEditorStateAfterCommit,
     // The handler is declared below because the visible graph projection
     // depends on the drag hook. It is only invoked after initialization,
     // when a user drops a node onto the trash.
@@ -789,7 +790,6 @@ function AppContent() {
     setActiveTab,
     setHoveredEditorNodeId,
     setHoveredEditorEdgeId,
-    rightPanelTab,
   });
 
   const {

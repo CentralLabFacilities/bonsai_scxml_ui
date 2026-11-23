@@ -127,6 +127,15 @@ export default function CanvasContextMenu({ contextMenu, activeMode, hasGraphCli
         </>
       )}
 
+      {contextMenu.kind === "selection" && contextMenu.canWrap && (
+        <>
+          <button className="context-menu-item" onClick={() => handleSelectAction("copy")}>Copy selection</button>
+          <div className="context-menu-divider" aria-hidden="true" />
+          <button className="context-menu-item" onClick={() => handleSelectAction("compound")}>Wrap in Compound</button>
+          <button className="context-menu-item" onClick={() => handleSelectAction("parallel")}>Wrap in Parallel</button>
+        </>
+      )}
+
       {contextMenu.kind === "node" && (
         <>
           {!contextMenu.isStructuralNode && (

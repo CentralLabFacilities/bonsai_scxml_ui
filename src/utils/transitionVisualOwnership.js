@@ -141,6 +141,48 @@ export function canonicalizeVisibleEdgeChanges(changes = [], semanticEdges = [],
 }
 
 /**
+ * Rebase only the VISIBLE incoming edges when wrapping sibling states in a
+ * Compound or Parallel. Their actual source, event, guard, assignments and
+ * order remain individual; the boundary projector owns any helper segments.
+ *
+ * Compound entry via its chosen initial child is special: it becomes a real
+ * incoming Compound target, as before. Noninitial child targets and Parallel
+ * entries retain their original semantic target in boundary metadata.
+ */
+export function routeIncomingTransitionsForContainerWrap(edges, selectedStateIds, containerId, kind, initialChildId = null) {
+  if (kind !== "compound" && kind !== "parallel") return edges;
+  const targetHandle = kind === "compound" ? "transition-target" : "target";
+  return edges.map((edge) => {
+    const semanticSource = edge.data?.boundaryOriginalSource || edge.data?.compoundOriginalSource ||
+      edge.data?.parallelOriginalSource || edge.source;
+    const semanticTarget = edge.data?.boundaryOriginalTarget || edge.data?.compoundOriginalTarget ||
+      edge.data?.parallelOriginalTarget || edge.target;
+    if (selectedStateIds.has(semanticSource) || !selectedStateIds.has(semanticTarget)) return edge;
+
+    if (kind === "compound" && semanticTarget === initialChildId) {
+      const data = { ...(edge.data || {}) };
+      delete data.boundaryOriginalTarget;
+      delete data.compoundOriginalTarget;
+      delete data.parallelOriginalTarget;
+      return { ...edge, target: containerId, targetHandle, data };
+    }
+
+    return {
+      ...edge,
+      target: containerId,
+      targetHandle,
+      data: {
+        ...(edge.data || {}),
+        boundaryOriginalTarget: semanticTarget,
+        ...(kind === "compound"
+          ? { compoundOriginalTarget: semanticTarget }
+          : { parallelOriginalTarget: semanticTarget }),
+      },
+    };
+  });
+}
+
+/**
  * A container's outgoing edge is a PRESENTATION of one or more real SCXML
  * transitions. The backing edges remain separate and ordered in the document.
  * Parallel lanes have distinct source IDs, so identical targets in two lanes

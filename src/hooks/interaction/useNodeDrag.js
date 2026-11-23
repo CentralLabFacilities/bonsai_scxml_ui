@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { resolveCollisionScope } from "../../utils/nodeCollisions";
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
-import { pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion.js";
-import { createEditorNodeIndex } from "../../utils/editorGraph";
+import {
+  pruneTransitionEdgesForDeletedStates,
+  pruneIncomingTransitionsForReparent,
+} from "../../utils/transitionDeletion.js";
+import {
+  createEditorNodeIndex,
+  reparentEditorNodeKeepingPosition,
+  reconcileReparentedCompoundInitials,
+} from "../../utils/editorGraph";
 import {
   findParallelLaneSkillConflicts,
   describeParallelLaneSkillConflict,
@@ -36,6 +43,7 @@ export function useNodeDrag({
   syncStatePosition,
   syncStateEditorPositions,
   syncSlotsAfterCommit,
+  syncEditorStateAfterCommit,
   requestDeleteNodes,
   onParallelSkillConflict,
 }) {
@@ -68,6 +76,7 @@ export function useNodeDrag({
   const dragTrashBoundsRef = useRef(null);
   const dragOriginParentIdRef = useRef(null);
   const dragOriginNodeRef = useRef(null);
+  const dragOriginNodesRef = useRef(new Map());
 
   const buildDragContainerIndex = useCallback((currentNodes) => {
     const graphIndex = createEditorNodeIndex(currentNodes);
@@ -126,7 +135,7 @@ export function useNodeDrag({
   }, []);
 
   const handleNodeDragStart = useCallback(
-    (event, node) => {
+    (event, node, draggedNodes = []) => {
       if (dragFrameRef.current !== null) {
         cancelAnimationFrame(dragFrameRef.current);
         dragFrameRef.current = null;
@@ -137,6 +146,15 @@ export function useNodeDrag({
       // hit-test index once here instead of deriving signatures from the
       // full nodes array on every pointer-driven position update.
       const currentNodes = getNodes();
+      const draggedIds = new Set([node.id, ...(draggedNodes || []).map((candidate) => candidate.id)]);
+      dragOriginNodesRef.current = new Map(currentNodes
+        .filter((candidate) => draggedIds.has(candidate.id))
+        .map((candidate) => [candidate.id, {
+          parentId: candidate.parentId,
+          position: { ...candidate.position },
+          extent: candidate.extent,
+          expandParent: candidate.expandParent,
+        }]));
       dragContainerIndexRef.current = buildDragContainerIndex(currentNodes);
 
       // DOM hit-testing (elementFromPoint) can force browser style/layout
@@ -170,7 +188,7 @@ export function useNodeDrag({
       if (node.parentId && node.type !== "parallelLane") {
         setNodes((allNodes) =>
           allNodes.map((candidate) =>
-            candidate.id === node.id
+            draggedIds.has(candidate.id) && candidate.parentId
               ? {
                   ...candidate,
                   extent: undefined,
@@ -262,7 +280,7 @@ export function useNodeDrag({
   );
 
   const handleNodeDragStop = useCallback(
-    (event, node) => {
+    (event, node, draggedNodes = []) => {
       flushPendingNodeChanges?.();
       if (dragFrameRef.current !== null) {
         cancelAnimationFrame(dragFrameRef.current);
@@ -271,6 +289,9 @@ export function useNodeDrag({
       pendingNodeDragRef.current = null;
       const dragOriginParentId = dragOriginParentIdRef.current;
       const dragOriginNode = dragOriginNodeRef.current;
+      const dragOriginNodes = dragOriginNodesRef.current;
+      dragOriginNodesRef.current = new Map();
+      let needsStructuralSync = false;
       dragContainerIndexRef.current = {
         lanes: [],
         compounds: [],
@@ -289,7 +310,7 @@ export function useNodeDrag({
         // deletion pipeline handles descendants, visual references, event
         // cleanup, slot bindings, parallel lanes, and Rust synchronization.
         // Keeping this path here caused divergent cleanup and stale SCXML.
-        requestDeleteNodes?.([node.id]);
+        requestDeleteNodes?.([...new Set([node.id, ...(draggedNodes || []).map((candidate) => candidate.id)])]);
         setDraggingNodeId(null);
         setIsDraggingNode(false);
         setIsOverTrash(false);
@@ -323,34 +344,13 @@ export function useNodeDrag({
 
           if (!liveNode) return currentNodes;
 
-          const absolute = graphIndex.getAbsolutePosition(liveNode);
           const sourceParent = sourceNode?.parentId ? graphIndex.byId.get(sourceNode.parentId) : null;
-
-          let nextNodes = currentNodes.map((candidate) => {
-            if (candidate.id !== liveNode.id) return candidate;
-
-            if (!sourceParent) {
-              return {
-                ...candidate,
-                parentId: undefined,
-                extent: undefined,
-                expandParent: undefined,
-                position: absolute,
-              };
-            }
-
-            const parentAbsolute = graphIndex.getAbsolutePosition(sourceParent);
-            return {
-              ...candidate,
-              parentId: sourceParent.id,
-              extent: "parent",
-              expandParent: true,
-              position: {
-                x: absolute.x - parentAbsolute.x,
-                y: absolute.y - parentAbsolute.y,
-              },
-            };
+          const relocated = reparentEditorNodeKeepingPosition(liveNode, sourceParent?.id || null, graphIndex, {
+            extent: sourceParent ? "parent" : undefined,
+            expandParent: sourceParent ? true : undefined,
           });
+          if (!relocated) return currentNodes;
+          let nextNodes = currentNodes.map((candidate) => candidate.id === liveNode.id ? relocated : candidate);
 
           if (sourceParent?.type === "compound") {
             nextNodes = fitCompoundAndAncestorCompounds(nextNodes, sourceParent.id);
@@ -391,9 +391,9 @@ export function useNodeDrag({
         // Evaluate only once at drop, never during pointer movement.
         // Reject moves of an entire compound/parallel subtree as well as
         // individual skills into another region of the same parallel.
-        const movedSkillIds = new Set([draggedNode.id]);
+        const movedSkillIds = new Set([draggedNode.id, ...(draggedNodes || []).map((candidate) => candidate.id)]);
         currentNodes.forEach((candidate) => {
-          if (graphIndex.getAncestorIds(candidate).has(draggedNode.id)) {
+          if ([...graphIndex.getAncestorIds(candidate)].some((id) => movedSkillIds.has(id))) {
             movedSkillIds.add(candidate.id);
           }
         });
@@ -407,17 +407,14 @@ export function useNodeDrag({
           // Restore the exact original hierarchy and position, and do not
           // disconnect transitions or send an invalid lane move to Rust.
           return {
-            nodes: currentNodes.map((candidate) =>
-              candidate.id === dragOriginNode?.id
-                ? {
-                    ...candidate,
-                    parentId: dragOriginNode.parentId,
-                    position: dragOriginNode.position,
-                    extent: dragOriginNode.extent,
-                    expandParent: dragOriginNode.expandParent,
-                  }
-                : candidate,
-            ),
+            nodes: currentNodes.map((candidate) => {
+              const origin = dragOriginNodes.get(candidate.id) ||
+                (candidate.id === dragOriginNode?.id ? dragOriginNode : null);
+              return origin ? { ...candidate,
+                parentId: origin.parentId, position: origin.position,
+                extent: origin.extent, expandParent: origin.expandParent,
+              } : candidate;
+            }),
             edges: currentEdges,
           };
         };
@@ -468,6 +465,88 @@ export function useNodeDrag({
         // The shared drop resolver already chooses the deepest real
         // user-facing container; automatic lane wrappers are mapped above.
 
+        // A React Flow multi-node drag moves all selected nodes visually.
+        // Commit their new parentage together rather than reparenting only
+        // the primary node and fitting against one child's footprint.
+        const draggedIds = new Set((draggedNodes || []).map((candidate) => candidate.id));
+        draggedIds.add(draggedNode.id);
+        const movedRoots = [...draggedIds]
+          .map((id) => graphIndex.byId.get(id))
+          .filter((candidate) => candidate && candidate.type !== "parallelLane" &&
+            candidate.type !== "slot" && !candidate.data?.isStateClone && !candidate.data?.isSkillClone &&
+            ![...graphIndex.getAncestorIds(candidate)].some((id) => draggedIds.has(id)));
+        if (movedRoots.length > 1) {
+          const nextParentId = targetCompound?.id || targetLaneAtDrop?.id || null;
+          if (nextParentId && movedRoots.some((candidate) =>
+            candidate.id === nextParentId || graphIndex.getAncestorIds(graphIndex.byId.get(nextParentId)).has(candidate.id))) {
+            return finishReparent(currentNodes, currentEdges);
+          }
+          const replacements = new Map();
+          for (const candidate of movedRoots) {
+            const relocated = reparentEditorNodeKeepingPosition(candidate, nextParentId, graphIndex, {
+              extent: undefined,
+              expandParent: undefined,
+            });
+            if (!relocated) return null;
+            replacements.set(candidate.id, relocated);
+          }
+          let nextNodes = currentNodes.map((candidate) => replacements.get(candidate.id) || candidate);
+          const formerCompoundIds = new Set(movedRoots.map((candidate) => candidate.parentId)
+            .filter((id) => graphIndex.byId.get(id)?.type === "compound"));
+          for (const parentId of formerCompoundIds) {
+            nextNodes = fitCompoundAndAncestorCompounds(nextNodes, parentId);
+          }
+          // A selection can extend outside the destination's left/top edge.
+          // Grow/rebase for every selected child before the shared final fit;
+          // absolute positions stay fixed throughout.
+          if (nextParentId) {
+            for (const candidate of movedRoots) {
+              nextNodes = growContainerForDraggedChild(nextNodes, candidate.id);
+            }
+          }
+          if (targetCompound) {
+            nextNodes = fitCompoundAndAncestorCompounds(nextNodes, targetCompound.id);
+          }
+          nextNodes = reconcileReparentedCompoundInitials(nextNodes, [
+            ...movedRoots.map((candidate) => candidate.parentId), nextParentId,
+          ]);
+          const affectedLaneIds = new Set();
+          for (const candidate of movedRoots) {
+            const originalLane = graphIndex.findAncestor(candidate, (parent) => parent.type === "parallelLane");
+            if (originalLane) affectedLaneIds.add(originalLane.id);
+          }
+          const newIndex = createEditorNodeIndex(nextNodes);
+          for (const candidate of movedRoots) {
+            const updated = newIndex.byId.get(candidate.id);
+            const lane = updated && newIndex.findAncestor(updated, (parent) => parent.type === "parallelLane");
+            if (lane) affectedLaneIds.add(lane.id);
+          }
+          for (const laneId of affectedLaneIds) {
+            const lane = newIndex.byId.get(laneId);
+            if (lane?.parentId) nextNodes = growParallelToLaneContents(nextNodes, lane.parentId);
+          }
+          let nextEdges = currentEdges;
+          for (const candidate of movedRoots) {
+            const originalLane = graphIndex.findAncestor(candidate, (parent) => parent.type === "parallelLane");
+            const updatedIndex = createEditorNodeIndex(nextNodes);
+            const updated = updatedIndex.byId.get(candidate.id);
+            const currentLane = updated && updatedIndex.findAncestor(updated, (parent) => parent.type === "parallelLane");
+            if (originalLane && currentLane && originalLane.id !== currentLane.id) {
+              nextEdges = disconnectCrossLaneTransitions(nextEdges, candidate.id);
+            }
+          }
+          const changedRoots = movedRoots.filter((candidate) =>
+            candidate.parentId !== nextParentId).map((candidate) => candidate.id);
+          if (changedRoots.length) {
+            const pruned = pruneIncomingTransitionsForReparent(nextNodes, nextEdges, changedRoots);
+            nextNodes = pruned.nodes;
+            nextEdges = pruned.edges;
+          }
+          const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(nextNodes), nextEdges);
+          needsStructuralSync = true;
+          return finishReparent(rebuilt.nodes, rebuilt.edges);
+        }
+
         // Keep manual positioning authoritative (no collision packing),
         // but grow the containing tree when this child's new footprint
         // reaches across its border. This also works for nested compounds.
@@ -479,52 +558,14 @@ export function useNodeDrag({
         }
 
         if ((sourceCompound || targetCompound) && (targetCompound || !targetLaneAtDrop)) {
-          const absolute = graphIndex.getAbsolutePosition(draggedNode);
-
-          // Zunächst aus aktuellem Parent lösen
-          let next = currentNodes.map((c) =>
-            c.id === draggedNode.id
-              ? {
-                  ...c,
-                  parentId: undefined,
-                  extent: undefined,
-                  position: absolute,
-                }
-              : c,
-          );
-
-          if (targetCompound) {
-            const compoundPosition = graphIndex.getAbsolutePosition(targetCompound);
-
-            // Absolute Position der Node in eine
-            // relative Compound-Position umrechnen
-            const relativePosition = {
-              x: absolute.x - compoundPosition.x,
-              y: absolute.y - compoundPosition.y,
-            };
-
-            next = next.map((c) =>
-              c.id === draggedNode.id
-                ? {
-                    ...c,
-                    parentId: targetCompound.id,
-                    extent: undefined,
-                    expandParent: undefined,
-
-                    position: relativePosition,
-                  }
-                : c,
-            );
-          } else {
-            next = next.map((c) =>
-              c.id === draggedNode.id
-                ? {
-                    ...c,
-                    position: absolute,
-                  }
-                : c,
-            );
-          }
+          // Reparent in one graph publication. The source and destination
+          // positions are resolved against the same pre-mutation hierarchy.
+          const relocated = reparentEditorNodeKeepingPosition(draggedNode, targetCompound?.id || null, graphIndex, {
+            extent: undefined,
+            ...(targetCompound ? { expandParent: undefined } : {}),
+          });
+          if (!relocated) return null;
+          let next = currentNodes.map((candidate) => candidate.id === draggedNode.id ? relocated : candidate);
 
           // Reparenting preserves the dragged node's coordinates. Only
           // grow affected containers; collision auto-layout is reserved
@@ -536,6 +577,8 @@ export function useNodeDrag({
             next = fitCompoundAndAncestorCompounds(next, targetCompound.id);
           }
 
+          next = reconcileReparentedCompoundInitials(next, [draggedNode.parentId, targetCompound?.id]);
+
           // Boundary helpers are a visual projection of the semantic
           // transition source/target plus the current containment tree.
           // Rebuild them once from the canonical logical-source metadata
@@ -546,7 +589,11 @@ export function useNodeDrag({
             : null;
           const crossesLanes = Boolean(oldLane && newLane && oldLane.id !== newLane.id);
           const nextEdges = crossesLanes ? disconnectCrossLaneTransitions(currentEdges, draggedNode.id) : currentEdges;
-          const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(next), nextEdges);
+          const pruned = draggedNode.parentId !== (targetCompound?.id || null)
+            ? pruneIncomingTransitionsForReparent(next, nextEdges, [draggedNode.id])
+            : { nodes: next, edges: nextEdges, removedCount: 0 };
+          if (pruned.removedCount) needsStructuralSync = true;
+          const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(pruned.nodes), pruned.edges);
           return finishReparent(rebuilt.nodes, rebuilt.edges);
         }
 
@@ -565,59 +612,36 @@ export function useNodeDrag({
 
         const targetParallel = targetLane ? graphIndex.byId.get(targetLane.parentId) : null;
 
-        const absolutePosition = graphIndex.getAbsolutePosition(draggedNode);
-
         let nextNodes = currentNodes.filter((candidate) => candidate.id !== draggedNode.id);
 
         const normalizeLane = (lane) => {
           if (!lane) return;
-          const parallel = createEditorNodeIndex(nextNodes).byId.get(lane.parentId);
-          if (parallel) {
-            nextNodes = growParallelToLaneContents(nextNodes, parallel.id);
-          }
+          const parallel = graphIndex.byId.get(lane.parentId);
+          if (parallel) nextNodes = growParallelToLaneContents(nextNodes, parallel.id);
         };
 
         if (targetLane) {
-          const targetParent = targetLane;
-
-          // Absolute Position des Parents bestimmen. The temporary
-          // node index avoids walking the full node array for each
-          // ancestor in nested parallel/compound structures.
-          const parentAbsolutePosition = createEditorNodeIndex(nextNodes).getAbsolutePosition(targetParent);
-
-          nextNodes.push({
-            ...draggedNode,
-
-            parentId: targetParent.id,
+          const relocated = reparentEditorNodeKeepingPosition(draggedNode, targetLane.id, graphIndex, {
             extent: undefined,
             expandParent: undefined,
-
-            position: {
-              x: absolutePosition.x - parentAbsolutePosition.x,
-
-              y: absolutePosition.y - parentAbsolutePosition.y,
-            },
-
             selected: false,
           });
+          if (!relocated) return null;
+          nextNodes.push(relocated);
         } else if (sourceLane) {
-          // Node wurde aus einem Parallel State gezogen.
-          nextNodes.push({
-            ...draggedNode,
-            parentId: undefined,
+          const relocated = reparentEditorNodeKeepingPosition(draggedNode, null, graphIndex, {
             extent: undefined,
-            position: absolutePosition,
             selected: false,
           });
+          if (!relocated) return null;
+          nextNodes.push(relocated);
         } else {
-          nextNodes.push({
-            ...draggedNode,
-            extent: undefined,
-          });
+          nextNodes.push({ ...draggedNode, extent: undefined });
         }
 
         if (sourceCompound?.id) {
           nextNodes = fitCompoundAndAncestorCompounds(nextNodes, sourceCompound.id);
+          nextNodes = reconcileReparentedCompoundInitials(nextNodes, [sourceCompound.id]);
         }
         normalizeLane(sourceLane);
 
@@ -699,7 +723,11 @@ export function useNodeDrag({
         // boundary exit points after the final parent/position is known so
         // dragging into/out of Compound/Parallel updates the border edges
         // immediately and keeps the original skill.event semantics.
-        const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(nextNodes), nextEdges);
+        const pruned = draggedNode.parentId !== (targetLane?.id || null)
+          ? pruneIncomingTransitionsForReparent(nextNodes, nextEdges, [draggedNode.id])
+          : { nodes: nextNodes, edges: nextEdges, removedCount: 0 };
+        if (pruned.removedCount) needsStructuralSync = true;
+        const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(pruned.nodes), pruned.edges);
         return finishReparent(rebuilt.nodes, rebuilt.edges);
       });
 
@@ -748,6 +776,10 @@ export function useNodeDrag({
 
       if (node.type === "slot") {
         if (activeMode !== "slots" && activeMode !== "overview") void syncSlotsAfterCommit?.();
+      } else if (needsStructuralSync) {
+        // A multi-node move or deleted incoming route must be persisted as
+        // ONE canonical document, not separate position-only commands.
+        void syncEditorStateAfterCommit?.();
       } else {
         void syncStatePosition?.(node.id, dragOriginParentId);
       }
@@ -768,6 +800,7 @@ export function useNodeDrag({
       syncStatePosition,
       syncStateEditorPositions,
       syncSlotsAfterCommit,
+      syncEditorStateAfterCommit,
       requestDeleteNodes,
       onParallelSkillConflict,
       setSelectedNodeId,

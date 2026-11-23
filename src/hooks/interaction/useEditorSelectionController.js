@@ -17,7 +17,6 @@ export function useEditorSelectionController({
   setActiveTab,
   setHoveredEditorNodeId,
   setHoveredEditorEdgeId,
-  rightPanelTab,
 }) {
   const handleEdgeClick = useCallback(
     (event, edge) => {
@@ -120,7 +119,8 @@ export function useEditorSelectionController({
   );
 
   // Keep graph selection separate from opening the Details inspector. A
-  // single click should only focus a node; double-click is the explicit
+  // single click should only focus a node and update any already-open Details
+  // panel; double-click is the explicit
   // request to inspect it. Resolve editor-generated lane structures to their
   // semantic Parallel so neither interaction exposes an internal wrapper.
   const getInspectableNode = useCallback(
@@ -148,11 +148,8 @@ export function useEditorSelectionController({
       onClearTransitionGroup?.();
       clearAllEdgeSelection();
       setSelectedNodeId(getInspectableNode(node).id);
-      if (rightPanelTab !== "problems") {
-        setRightPanelTab("details");
-      }
     },
-    [onClearTransitionGroup, clearAllEdgeSelection, getInspectableNode, setSelectedNodeId, setRightPanelTab, rightPanelTab],
+    [onClearTransitionGroup, clearAllEdgeSelection, getInspectableNode, setSelectedNodeId],
   );
 
   const handleNodeDoubleClick = useCallback(

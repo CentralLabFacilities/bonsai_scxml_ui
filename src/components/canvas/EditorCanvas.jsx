@@ -659,6 +659,10 @@ export default function EditorCanvas({
     (event, node) => handleContextMenuOpen(event, node),
     [handleContextMenuOpen],
   );
+  const handleFlowSelectionContextMenu = useCallback(
+    (event, selectedNodes) => handleContextMenuOpen(event, null, null, selectedNodes),
+    [handleContextMenuOpen],
+  );
   const handleFlowPaneContextMenu = useCallback(
     (event) => handleContextMenuOpen(event),
     [handleContextMenuOpen],
@@ -692,6 +696,25 @@ export default function EditorCanvas({
         releaseDragHover(event);
         traceDragEvent("drag:stop-handler:return");
         endDragTrace(node);
+      }
+    },
+    [handleNodeDragStop, releaseDragHover],
+  );
+  // Dragging the React Flow selection box uses selection callbacks rather
+  // than node callbacks. Both gestures must commit the same selected nodes.
+  const handleFlowSelectionDragStart = useCallback(
+    (event, selectedNodes) => {
+      if (selectedNodes?.length) handleNodeDragStart(event, selectedNodes[0], selectedNodes);
+    },
+    [handleNodeDragStart],
+  );
+  const handleFlowSelectionDragStop = useCallback(
+    (event, selectedNodes) => {
+      if (!selectedNodes?.length) return;
+      try {
+        handleNodeDragStop(event, selectedNodes[0], selectedNodes);
+      } finally {
+        releaseDragHover(event);
       }
     },
     [handleNodeDragStop, releaseDragHover],
@@ -819,6 +842,7 @@ export default function EditorCanvas({
               onPaneClick={handlePaneClick}
               onPaneContextMenu={handleFlowPaneContextMenu}
               onNodeContextMenu={handleFlowNodeContextMenu}
+              onSelectionContextMenu={handleFlowSelectionContextMenu}
               multiSelectionKeyCode={["Shift", "Control", "Meta"]}
               // Left-drag is reserved for box selection. Pan the viewport
               // with either the middle or right mouse button.
@@ -836,6 +860,8 @@ export default function EditorCanvas({
               onNodeDragStart={handleFlowNodeDragStart}
               onNodeDrag={handleFlowNodeDrag}
               onNodeDragStop={handleFlowNodeDragStop}
+              onSelectionDragStart={handleFlowSelectionDragStart}
+              onSelectionDragStop={handleFlowSelectionDragStop}
               onMoveStart={handleViewportMoveStart}
               onMove={handleFlowMove}
               onMoveEnd={handleViewportMoveEnd}

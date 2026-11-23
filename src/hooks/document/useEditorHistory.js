@@ -15,6 +15,15 @@ const cloneGraphValue = (value) => {
 };
 
 const HISTORY_NODE_VOLATILE_KEYS = new Set(["selected", "dragging", "measured"]);
+// These fields are re-normalized by React Flow and the container presentation
+// after a document restore. Keep them in snapshots so restoring a node retains
+// its interaction constraints, but never treat their isolated changes as an
+// authored edit (which would discard the redo branch).
+const HISTORY_NODE_COMPARISON_IGNORED_KEYS = new Set([
+  ...HISTORY_NODE_VOLATILE_KEYS,
+  "expandParent",
+  "extent",
+]);
 const HISTORY_EDGE_VOLATILE_KEYS = new Set(["selected"]);
 
 const historyValueEqual = (a, b, ignoredKeys = null) => {
@@ -255,7 +264,7 @@ export function useEditorHistory({
         current.nodes || [],
         nodeHistoryCacheRef,
         sanitizeNodeForHistory,
-        HISTORY_NODE_VOLATILE_KEYS,
+        HISTORY_NODE_COMPARISON_IGNORED_KEYS,
         previous.nodes,
       ),
       edges: canonicalizeGraphCollection(
@@ -269,7 +278,7 @@ export function useEditorHistory({
         current.slotNodes || [],
         slotNodeHistoryCacheRef,
         sanitizeNodeForHistory,
-        HISTORY_NODE_VOLATILE_KEYS,
+        HISTORY_NODE_COMPARISON_IGNORED_KEYS,
         previous.slotNodes,
       ),
       slotEdges: canonicalizeGraphCollection(
@@ -336,16 +345,10 @@ export function useEditorHistory({
     }
 
     if (applyingHistoryRef.current) {
-      // All state setters used by a history restore are normally batched,
-      // but React Flow can still emit one extra derived update. Only
-      // consume the restore guard once the live graph has converged on
-      // the history entry; otherwise that extra update gets recorded as
-      // a new branch and destroys redo / traps Ctrl+Z on one step.
-      const restoredSnapshot = createHistorySnapshot();
-      const currentEntry = historyRef.current[historyIndexRef.current];
-      if (snapshotsEqual(currentEntry?.snapshot, restoredSnapshot)) {
-        applyingHistoryRef.current = false;
-      }
+      // Do not release the guard at the first matching commit. React Flow's
+      // measurement/handle updates can arrive *after* that render and would
+      // otherwise be mistaken for an authored edit, truncating redo. The
+      // restore settles after its scheduled node-internals refresh below.
       return;
     }
 
@@ -394,6 +397,11 @@ export function useEditorHistory({
         historyTimerRef.current = null;
       }
       applyingHistoryRef.current = true;
+      // A user can invoke undo then redo before the previous restore has
+      // finished its measurement pass. Cancel that pass so it cannot settle
+      // (or overwrite) the newer history position.
+      for (const frame of restoreFramesRef.current) cancelAnimationFrame(frame);
+      restoreFramesRef.current.clear();
 
       // Restore the exact saved document. Geometry normalization here used
       // to mutate the snapshot during undo, which immediately created a new
@@ -474,6 +482,21 @@ export function useEditorHistory({
         restoreFramesRef.current.delete(frame);
         if (!ownsHistory(epoch)) return;
         restoredNodes.forEach((node) => updateNodeInternals(node.id));
+        // React Flow may publish geometry changes after updateNodeInternals.
+        // Allow that next render to settle before enabling ordinary history
+        // recording. Rebase only the restored entry, preserving its redo
+        // siblings and keeping normalized geometry out of the undo stack.
+        const settleFrame = requestAnimationFrame(() => {
+          restoreFramesRef.current.delete(settleFrame);
+          if (!ownsHistory(epoch)) return;
+          const currentEntry = historyRef.current[historyIndexRef.current];
+          const settledSnapshot = createHistorySnapshot();
+          if (currentEntry && !snapshotsEqual(currentEntry.snapshot, settledSnapshot)) {
+            historyRef.current[historyIndexRef.current] = { snapshot: settledSnapshot };
+          }
+          applyingHistoryRef.current = false;
+        });
+        restoreFramesRef.current.add(settleFrame);
       });
       restoreFramesRef.current.add(frame);
     },
@@ -489,6 +512,7 @@ export function useEditorHistory({
       setRightPanelTab,
       updateNodeInternals,
       syncRustDocument,
+      createHistorySnapshot,
     ],
   );
 

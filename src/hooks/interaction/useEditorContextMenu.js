@@ -65,7 +65,7 @@ export function useEditorContextMenu({
   );
 
   const handleContextMenuOpen = useCallback(
-    (event, clickedNode = null, clickedEdge = null) => {
+    (event, clickedNode = null, clickedEdge = null, contextSelection = null) => {
       event.preventDefault();
       event.stopPropagation();
 
@@ -150,6 +150,28 @@ export function useEditorContextMenu({
                 allEditorNodes.find((node) => node.id === slotSkillNodeId),
               )} ↔ ${getContextNodeLabel(allEditorNodes.find((node) => node.id === slotNodeId))}`
             : `${getContextNodeLabel(sourceNode)}.${logicalSourceHandle} → ${getContextNodeLabel(targetNode)}`,
+        });
+        return;
+      }
+
+      // React Flow renders a selection overlay above the selected nodes.
+      // Its context menu event does NOT reach onNodeContextMenu. Always use
+      // the current coherent sibling selection, not an arbitrary first node.
+      const selectedSet = contextSelection?.length ? contextSelection : selectedNodes;
+      const eligibleSelection = selectedSet.length > 1 &&
+        selectedSet.length === selectedNodes.length &&
+        selectedSet.every((candidate) => selectedNodes.some((selected) => selected.id === candidate.id)) &&
+        selectedSet.every((candidate) => candidate.parentId === selectedSet[0].parentId &&
+          !["slot", "parallelLane"].includes(candidate.type) &&
+          !candidate.data?.autoParallelLaneCompound && !isEditorCloneNode(candidate));
+      if (eligibleSelection && (!clickedNode || clickedNode.selected)) {
+        setContextMenu({
+          kind: "selection",
+          x: event.clientX,
+          y: event.clientY,
+          flowPosition: flowPos,
+          title: `${selectedSet.length} selected states`,
+          canWrap: true,
         });
         return;
       }
@@ -269,6 +291,7 @@ export function useEditorContextMenu({
     },
     [
       nodes,
+      selectedNodes,
       screenToFlowPosition,
       selectSlotEdge,
       selectTransitionEdge,
@@ -328,13 +351,13 @@ export function useEditorContextMenu({
           });
         }
       } else if (type === "compound") {
-        if (hasSelection && contextMenu?.kind === "node") {
+        if (hasSelection && ["node", "selection"].includes(contextMenu?.kind)) {
           handleCreateCompoundFromSelected();
         } else {
           handleCreateEmptyCompound(contextMenu?.flowPosition);
         }
       } else if (type === "parallel") {
-        if (hasSelection && contextMenu?.kind === "node") {
+        if (hasSelection && ["node", "selection"].includes(contextMenu?.kind)) {
           handleCreateParallelFromSelected();
         } else {
           handleCreateEmptyParallel(contextMenu?.flowPosition);
@@ -342,7 +365,7 @@ export function useEditorContextMenu({
       } else if (type === "submachine") {
         const nextIndex = nodes.filter((node) => node.type === "submachine").length + 1;
         setPendingSubMachineCreation({
-          fromSelection: hasSelection && contextMenu?.kind === "node",
+          fromSelection: hasSelection && ["node", "selection"].includes(contextMenu?.kind),
           flowPosition: contextMenu?.flowPosition,
           defaultDirectory: behaviorDirectories[0]?.path || "",
           defaultFileName: `SubMachine_${nextIndex}.xml`,

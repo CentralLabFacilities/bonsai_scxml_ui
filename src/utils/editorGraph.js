@@ -1,3 +1,34 @@
+/**
+ * Convert a position to another origin in the SAME coordinate frame.
+ * Used for committed reparent/wrap operations, never during pointer moves.
+ */
+export const getEditorRelativePosition = (absolutePosition, parentAbsolutePosition = { x: 0, y: 0 }) => ({
+  x: Number(absolutePosition?.x || 0) - Number(parentAbsolutePosition?.x || 0),
+  y: Number(absolutePosition?.y || 0) - Number(parentAbsolutePosition?.y || 0),
+});
+
+/**
+ * Reparent a state without changing its absolute canvas position. The index
+ * must come from the pre-mutation graph so both origins are in one coordinate
+ * system. Semantic transition validation/reconciliation happens separately.
+ * A missing destination is rejected instead of silently making a root node.
+ */
+export const reparentEditorNodeKeepingPosition = (node, newParentId, graphIndex, overrides = {}) => {
+  if (!node || !graphIndex) return null;
+  const parent = newParentId ? graphIndex.byId.get(newParentId) : null;
+  if (newParentId && !parent) return null;
+  // A container cannot be moved inside itself or one of its descendants.
+  if (parent && (parent.id === node.id || graphIndex.getAncestorIds(parent).has(node.id))) return null;
+  const absolute = graphIndex.getAbsolutePosition(node);
+  const parentAbsolute = parent ? graphIndex.getAbsolutePosition(parent) : { x: 0, y: 0 };
+  return {
+    ...node,
+    parentId: parent?.id,
+    position: getEditorRelativePosition(absolute, parentAbsolute),
+    ...overrides,
+  };
+};
+
 export const createEditorNodeIndex = (nodes = []) => {
   const nodeList = Array.isArray(nodes) ? nodes : [];
   const byId = new Map();
@@ -870,4 +901,50 @@ export const renameParentSlot = (model, plan) => {
     };
   });
   return { ...model, nodes, manualSlots, slotNodes, slotEdges };
+};
+
+/**
+ * Reconcile only the compounds touched by a reparent operation. A moved
+ * initial child cannot remain its old parent's initial; an empty destination
+ * needs an initial child. Keep this in React's immediate visual graph while
+ * Rust validates/persists the same semantic hierarchy on commit.
+ */
+export const reconcileReparentedCompoundInitials = (nodes, compoundIds = []) => {
+  const parents = new Set(compoundIds.filter(Boolean));
+  if (!parents.size) return nodes;
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const childrenByParent = new Map();
+  for (const node of nodes) {
+    if (!parents.has(node.parentId) || node.data?.isSkillClone || node.data?.isStateClone) continue;
+    if (!childrenByParent.has(node.parentId)) childrenByParent.set(node.parentId, []);
+    childrenByParent.get(node.parentId).push(node);
+  }
+  const initialIds = new Map();
+  for (const id of parents) {
+    const parent = byId.get(id);
+    if (parent?.type !== "compound") continue;
+    const children = childrenByParent.get(id) || [];
+    const initial = children.find((node) => node.id === parent.data?.initialChildId) ||
+      children.find((node) => node.data?.isInitial) || children[0] || null;
+    initialIds.set(id, initial?.id || null);
+  }
+  if (!initialIds.size) return nodes;
+  return nodes.map((node) => {
+    if (initialIds.has(node.id)) {
+      const id = initialIds.get(node.id);
+      const oldId = node.data?.initialChildId || null;
+      const initialNode = id ? byId.get(id) : null;
+      const nextName = initialNode?.data?.fullSkillName || initialNode?.data?.scxmlStateId ||
+        initialNode?.data?.label || initialNode?.id || null;
+      const hasLegacyInitial = node.data?.initialSubState != null;
+      if (oldId === id && (!hasLegacyInitial || node.data.initialSubState === nextName)) return node;
+      return { ...node, data: { ...node.data, initialChildId: id,
+        ...(hasLegacyInitial ? { initialSubState: nextName } : {}),
+      } };
+    }
+    if (!initialIds.has(node.parentId)) return node;
+    const shouldBeInitial = initialIds.get(node.parentId) === node.id;
+    if (Boolean(node.data?.isInitial) === shouldBeInitial) return node;
+    return { ...node, data: { ...node.data, isInitial: shouldBeInitial } };
+  });
 };

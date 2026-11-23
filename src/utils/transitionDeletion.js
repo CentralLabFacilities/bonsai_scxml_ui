@@ -198,3 +198,131 @@ export function cleanEventsForDeletedTransitions(
     };
   });
 }
+
+/**
+ * Reparenting is different from wrapping an existing selection: only a move
+ * INTO a new compound/lane invalidates incoming transitions whose logical
+ * sources remain outside that destination scope. Outgoing and intra-scope
+ * transitions are untouched. Work on semantic edges, not displayed boundary
+ * fragments; preserve independent members of legacy shared exits.
+ *
+ * This returns a document-level edit so callers can publish nodes and edges
+ * atomically and synchronize the complete semantic snapshot in Rust.
+ */
+export function pruneIncomingTransitionsForReparent(nodes, edges, movedRootIds) {
+  const byId = new Map((nodes || []).map((node) => [node.id, node]));
+  const roots = [...new Set(movedRootIds || [])].map((id) => byId.get(id)).filter(Boolean);
+  const rootScopes = roots.filter((root) => root.parentId && byId.has(root.parentId));
+  if (!rootScopes.length) return { nodes, edges, removedCount: 0 };
+
+  const isInScope = (nodeId, scopeId) => {
+    let current = byId.get(nodeId);
+    const visited = new Set();
+    while (current && !visited.has(current.id)) {
+      if (current.id === scopeId) return true;
+      visited.add(current.id);
+      current = byId.get(current.parentId);
+    }
+    return false;
+  };
+  const scopeForTarget = (targetId) => rootScopes.find((root) =>
+    targetId === root.id || isInScope(targetId, root.id))?.parentId || null;
+
+  const semantic = (edge) => !edge?.data?.boundaryInternalEdge &&
+    !edge?.data?.compoundInternalEdge && !edge?.data?.parallelInternalEdge &&
+    !String(edge?.id || "").startsWith("edge-internal-boundary-") &&
+    !edge?.data?.editorVisualProjection && !edge?.data?.compoundInitialEdge &&
+    !edge?.data?.parallelEntryEdge;
+  const logicalTarget = (edge) => edge?.data?.boundaryOriginalTarget ||
+    edge?.data?.compoundOriginalTarget || edge?.data?.parallelOriginalTarget || edge?.target;
+  const logicalSources = (edge) => {
+    const entries = edge?.data?.boundaryOriginalSources;
+    if (Array.isArray(entries) && entries.length) {
+      return entries.map((entry) => ({
+        entry,
+        id: entry?.sourceId || entry?.nodeId || entry?.id,
+        handle: entry?.sourceHandle || entry?.handle || edge.sourceHandle,
+      }));
+    }
+    return [{
+      id: edge?.data?.boundaryOriginalSource || edge?.data?.compoundOriginalSource ||
+        edge?.data?.parallelOriginalSource || edge?.source,
+      handle: edge?.data?.boundaryOriginalSourceHandle || edge?.data?.compoundOriginalSourceHandle ||
+        edge?.data?.parallelOriginalSourceHandle || edge?.sourceHandle,
+    }];
+  };
+
+  // Imported event.target can use a full SCXML state name while visual edges
+  // use the node ID. Match only aliases of the SAME destination; do not clear
+  // another transition merely because it uses the same event handle.
+  const storedEventTarget = (edge, sourceId, handle) => {
+    const targetId = logicalTarget(edge);
+    const node = byId.get(targetId);
+    const aliases = new Set([targetId, node?.data?.fullSkillName,
+      node?.data?.scxmlStateId, node?.data?.label].filter(Boolean).map(String));
+    const expectedCond = String(edge.data?.cond || "");
+    const sourceEvents = byId.get(sourceId)?.data?.events || [];
+    const matched = sourceEvents.find((event) => String(event?.id || "") === String(handle || "") &&
+      String(event?.cond || "") === expectedCond && aliases.has(String(event?.target || "")));
+    return matched?.target || targetId;
+  };
+
+  const removedForEvents = [];
+  const remainingSemantic = [];
+  let removedCount = 0;
+  const nextEdges = (edges || []).flatMap((edge) => {
+    if (!semantic(edge)) return [edge];
+    const scopeId = scopeForTarget(logicalTarget(edge));
+    if (!scopeId) {
+      remainingSemantic.push(edge);
+      return [edge];
+    }
+    const sources = logicalSources(edge);
+    const survivors = sources.filter((source) => isInScope(source.id, scopeId));
+    const removed = sources.filter((source) => !isInScope(source.id, scopeId));
+    if (!removed.length) {
+      remainingSemantic.push(edge);
+      return [edge];
+    }
+    removedCount += removed.length;
+    // Cleanup needs the real source and target (not the displayed boundary
+    // anchor). Use synthetic IDs for removed shared members so the still-live
+    // semantic transition ID keeps its canonical order.
+    removed.forEach((source, index) => removedForEvents.push({
+      ...edge,
+      id: survivors.length ? `pruned-member:${edge.id}:${index}` : edge.id,
+      source: source.id,
+      sourceHandle: source.handle,
+      target: storedEventTarget(edge, source.id, source.handle),
+      data: { ...edge.data, boundaryOriginalSources: undefined,
+        boundaryOriginalSource: source.id, boundaryOriginalSourceHandle: source.handle },
+    }));
+    if (!survivors.length) return [];
+    const primary = survivors[0];
+    const data = { ...(edge.data || {}), boundaryOriginalSources: survivors.map((source) => source.entry) };
+    for (const key of ["boundaryOriginalSource", "boundaryOriginalSourceHandle", "boundaryExitId",
+      "compoundOriginalSource", "compoundOriginalSourceHandle", "compoundExitId",
+      "parallelOriginalSource", "parallelOriginalSourceHandle", "parallelExitId"]) delete data[key];
+    const retained = { ...edge, source: primary.id, sourceHandle: primary.handle, data };
+    remainingSemantic.push(retained);
+    return [retained];
+  });
+  if (!removedCount) return { nodes, edges, removedCount: 0 };
+
+  // Use the existing event-cleanup logic to prevent Rust's editor exporter
+  // from recreating a removed transition from a stale event.target fallback.
+  const nextNodes = cleanEventsForDeletedTransitions(
+    nodes,
+    removedForEvents,
+    remainingSemantic.map((edge) => ({ ...edge,
+      source: logicalSources(edge)[0]?.id || edge.source,
+      sourceHandle: logicalSources(edge)[0]?.handle || edge.sourceHandle,
+      target: storedEventTarget(edge, logicalSources(edge)[0]?.id, logicalSources(edge)[0]?.handle),
+    })),
+    {
+      getSourceId: (edge) => edge.source,
+      getSourceHandle: (edge) => edge.sourceHandle,
+    },
+  );
+  return { nodes: nextNodes, edges: nextEdges, removedCount };
+}

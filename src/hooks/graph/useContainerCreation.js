@@ -20,7 +20,8 @@ import {
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
 import { getLogicalEdgeSourceId } from "../../utils/transitionSemantics.js";
 import { cleanEventsForDeletedStates, pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion.js";
-import { isBoundaryTransitionFragment } from "../../utils/transitionVisualOwnership.js";
+import { isBoundaryTransitionFragment, routeIncomingTransitionsForContainerWrap } from "../../utils/transitionVisualOwnership.js";
+import { getEditorRelativePosition } from "../../utils/editorGraph.js";
 import { getOverviewLayoutNodeSize } from "../../utils/layoutUtils";
 import { getParallelLanes, reflowParallelLanes, reorderParallelLaneIds } from "../../utils/parallelLaneOrder.js";
 
@@ -729,10 +730,7 @@ export function useContainerCreation({
         parentId: compoundId,
         extent: "parent",
         expandParent: true,
-        position: {
-          x: node.position.x - (minX - padding),
-          y: node.position.y - (minY - padding - headerOffset),
-        },
+        position: getEditorRelativePosition(node.position, compoundNode.position),
         data: {
           ...(node.data || {}),
           isInitial: node.id === selectedInitialId,
@@ -741,51 +739,9 @@ export function useContainerCreation({
       };
     });
 
-    // Entering a container is a display concern: keep the semantic target
-    // state in metadata while rendering the edge against the new boundary.
-    const visuallyRoutedEdges = edges.map((edge) => {
-      const semanticTarget =
-        edge.data?.boundaryOriginalTarget ||
-        edge.data?.compoundOriginalTarget ||
-        edge.data?.parallelOriginalTarget ||
-        edge.target;
-      const semanticSource =
-        edge.data?.boundaryOriginalSource ||
-        edge.data?.compoundOriginalSource ||
-        edge.data?.parallelOriginalSource ||
-        edge.source;
-      if (!selectedIds.has(semanticSource) && selectedIds.has(semanticTarget)) {
-        // Entering the newly wrapped initial state is semantically the
-        // same as entering the Compound itself. Keep that transition
-        // as a real incoming Compound edge so wrapping cannot make it
-        // disappear. Direct entries to non-initial children retain
-        // their child target in editor-only metadata.
-        if (semanticTarget === selectedInitialId) {
-          const data = { ...(edge.data || {}) };
-          delete data.boundaryOriginalTarget;
-          delete data.compoundOriginalTarget;
-          delete data.parallelOriginalTarget;
-          return {
-            ...edge,
-            target: compoundId,
-            targetHandle: "transition-target",
-            data,
-          };
-        }
-
-        return {
-          ...edge,
-          target: compoundId,
-          targetHandle: "transition-target",
-          data: {
-            ...(edge.data || {}),
-            boundaryOriginalTarget: semanticTarget,
-            compoundOriginalTarget: semanticTarget,
-          },
-        };
-      }
-      return edge;
-    });
+    const visuallyRoutedEdges = routeIncomingTransitionsForContainerWrap(
+      edges, selectedIds, compoundId, "compound", selectedInitialId,
+    );
 
     const normalizedGraph = rebuildBoundaryTransitions(
       orderNodesParentsFirst([compoundNode, ...wrappedNodes]),
@@ -961,31 +917,9 @@ export function useContainerCreation({
       });
     remainingNodes.splice(insertIndex, 0, parallelNode);
 
-    const visuallyRoutedEdges = edges.map((edge) => {
-      const semanticTarget =
-        edge.data?.boundaryOriginalTarget ||
-        edge.data?.compoundOriginalTarget ||
-        edge.data?.parallelOriginalTarget ||
-        edge.target;
-      const semanticSource =
-        edge.data?.boundaryOriginalSource ||
-        edge.data?.compoundOriginalSource ||
-        edge.data?.parallelOriginalSource ||
-        edge.source;
-      if (!selectedIds.has(semanticSource) && selectedIds.has(semanticTarget)) {
-        return {
-          ...edge,
-          target: parallelId,
-          targetHandle: "target",
-          data: {
-            ...(edge.data || {}),
-            boundaryOriginalTarget: semanticTarget,
-            parallelOriginalTarget: semanticTarget,
-          },
-        };
-      }
-      return edge;
-    });
+    const visuallyRoutedEdges = routeIncomingTransitionsForContainerWrap(
+      edges, selectedIds, parallelId, "parallel",
+    );
 
     const normalizedGraph = rebuildBoundaryTransitions(
       [...remainingNodes, ...newLanes, ...movedNodes],

@@ -1332,9 +1332,7 @@ export function useEditorDisplay({
           const initialTargetHandle =
             initialChild.type === "parallel"
               ? "target"
-              : initialChild.type === "compound"
-                ? "target"
-                : "transition-target";
+              : "transition-target";
 
           return {
             id: `edge-compound-initial-${compound.id}-${initialChild.id}`,
