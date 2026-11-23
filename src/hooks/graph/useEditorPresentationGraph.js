@@ -471,6 +471,11 @@ export function useEditorPresentationGraph({
         // that resulting presentation flag rather than the resize ID itself,
         // so unrelated root nodes and structural lane frames retain identity.
         const forceNoExpandParent = Boolean(n.type === "parallelLane" || (resizingContainerId && n.parentId));
+        // React Flow's parent extent also constrains NodeResizer, independent
+        // of expandParent. Lift it ONLY for the compound currently being
+        // resized; restoring it afterward retains normal drag containment.
+        // No semantic parentId or persisted geometry policy is changed here.
+        const liftResizeExtent = Boolean(resizingContainerId === n.id && n.type === "compound" && n.parentId);
 
         const cached = previousCache.get(n.id);
         const canReuse = Boolean(
@@ -478,6 +483,7 @@ export function useEditorPresentationGraph({
           cached.sourceNode === n &&
           cached.hidden === hidden &&
           cached.forceNoExpandParent === forceNoExpandParent &&
+          cached.liftResizeExtent === liftResizeExtent &&
           cached.outgoingTransitionSignature === outgoingTransitionSignature &&
           cached.transitionOrderSignature === transitionOrderSignature &&
           cached.unexposedTransitionSignature === unexposedTransitionSignature &&
@@ -546,7 +552,7 @@ export function useEditorPresentationGraph({
           // Existing documents may still contain extent="parent" on
           // structural lane frames. Strip it before React Flow sees the
           // nodes, even before graph maintenance has normalized them.
-          ...(n.type === "parallelLane" ? { extent: undefined } : {}),
+          ...(n.type === "parallelLane" || liftResizeExtent ? { extent: undefined } : {}),
           hidden,
           data: injectedData,
           ...(visibleHeight > intrinsicHeight
@@ -561,6 +567,7 @@ export function useEditorPresentationGraph({
           sourceNode: n,
           hidden,
           forceNoExpandParent,
+          liftResizeExtent,
           outgoingTransitionSignature,
           transitionOrderSignature,
           unexposedTransitionSignature,

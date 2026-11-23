@@ -144,70 +144,100 @@ export function canonicalizeVisibleEdgeChanges(changes = [], semanticEdges = [],
  * A container's outgoing edge is a PRESENTATION of one or more real SCXML
  * transitions. The backing edges remain separate and ordered in the document.
  * Parallel lanes have distinct source IDs, so identical targets in two lanes
- * never create a shared port/group.
+ * never create a shared port/group. When a nested compound crosses an outer
+ * boundary, its compound-to-boundary helper is grouped by the same REAL
+ * semantic target, not by the intermediary visual lane/compound node.
  *
  * This projection runs only for React Flow rendering, never for SCXML export.
  */
 export function projectContainerTransitionGroups(edges = [], nodeById = new Map()) {
   const groups = new Map();
+  // Intermediate compound exits have a *visual* target at the next boundary
+  // (another compound or a parallel lane). Find their real target through the
+  // referenced SCXML transition; otherwise unrelated destinations would be
+  // grouped together simply because they cross the same lane boundary.
+  const semanticById = new Map(
+    edges.filter((edge) => !isBoundaryTransitionFragment(edge) && !edge?.data?.editorVisualProjection)
+      .map((edge) => [edge.id, edge]),
+  );
+  const groupInfo = (edge) => {
+    const source = nodeById.get(edge.source);
+    if (!source || !["compound", "parallelLane"].includes(source.type)) return null;
+    if (edge?.data?.editorVisualProjection) return null;
+
+    const intermediateCompoundExit =
+      source.type === "compound" &&
+      isBoundaryTransitionFragment(edge) &&
+      Boolean(edge.data?.boundarySemanticEdgeId);
+    // Only group intermediate helpers with an exact canonical transition.
+    // Legacy/ambiguous helpers must remain separately inspectable.
+    const canonical = intermediateCompoundExit ? semanticById.get(edge.data.boundarySemanticEdgeId) : null;
+    if (intermediateCompoundExit && !canonical) return null;
+    if (!intermediateCompoundExit && (isBoundaryTransitionFragment(edge) || !edge?.data?.boundaryOriginalSource)) {
+      return null;
+    }
+    const targetId = intermediateCompoundExit ? canonical.target : edge.target;
+    const key = `${encodeURIComponent(edge.source)}::${encodeURIComponent(targetId)}`;
+    return { key, targetId, canonical: canonical || edge, intermediateCompoundExit };
+  };
+
   for (const edge of edges) {
-    if (isBoundaryTransitionFragment(edge)) continue;
-    const origin = nodeById.get(edge.source);
-    if (
-      !["compound", "parallelLane"].includes(origin?.type) ||
-      !edge?.data?.boundaryOriginalSource ||
-      edge?.data?.editorVisualProjection
-    ) continue;
-    const key = `${encodeURIComponent(edge.source)}::${encodeURIComponent(edge.target)}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(edge);
+    const info = groupInfo(edge);
+    if (!info) continue;
+    if (!groups.has(info.key)) groups.set(info.key, []);
+    groups.get(info.key).push({ edge, info });
   }
 
   const emitted = new Set();
   const result = [];
   for (const edge of edges) {
-    const source = nodeById.get(edge.source);
-    if (
-      !["compound", "parallelLane"].includes(source?.type) ||
-      !edge?.data?.boundaryOriginalSource ||
-      isBoundaryTransitionFragment(edge)
-    ) {
+    const info = groupInfo(edge);
+    if (!info) {
       result.push(edge);
       continue;
     }
-    const key = `${encodeURIComponent(edge.source)}::${encodeURIComponent(edge.target)}`;
-    if (emitted.has(key)) continue;
-    emitted.add(key);
-    const members = groups.get(key) || [edge];
-    // Prefer a surviving route already configured by the user. Other member
-    // routes are not deleted; they're simply not displayed by the composite.
-    const routingOwner = members.find((candidate) => candidate.data?.controlPoints?.length) || members[0];
+    if (emitted.has(info.key)) continue;
+    emitted.add(info.key);
+    const members = groups.get(info.key) || [{ edge, info }];
+    // Preserve any configured visual routing for a surviving member. Helper
+    // edges otherwise retain their original automatic routing until grouped.
+    const routingOwner = members.find(({ edge: candidate }) => candidate.data?.controlPoints?.length)?.edge || edge;
     const eventCounts = new Map();
-    for (const member of members) {
-      const sources = Array.isArray(member.data?.boundaryOriginalSources) && member.data.boundaryOriginalSources.length
-        ? member.data.boundaryOriginalSources
+    const memberEdgeIds = [];
+    const seenEdgeIds = new Set();
+    for (const { edge: member, info: memberInfo } of members) {
+      const canonical = memberInfo.canonical;
+      if (seenEdgeIds.has(canonical.id)) continue;
+      seenEdgeIds.add(canonical.id);
+      memberEdgeIds.push(canonical.id);
+      const sources = Array.isArray(canonical.data?.boundaryOriginalSources) && canonical.data.boundaryOriginalSources.length
+        ? canonical.data.boundaryOriginalSources
         : [{
-            sourceId: member.data?.boundaryOriginalSource || member.source,
-            sourceHandle: member.data?.boundaryOriginalSourceHandle || member.sourceHandle,
+            sourceId: canonical.data?.boundaryOriginalSource || canonical.source,
+            sourceHandle: canonical.data?.boundaryOriginalSourceHandle || canonical.sourceHandle,
           }];
       const seen = new Set();
       for (const source of sources) {
         const sourceId = source.sourceId || source.nodeId || source.id;
         const sourceHandle = source.sourceHandle || source.handle;
-        const key = `${sourceId}::${sourceHandle}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        const sourceKey = `${sourceId}::${sourceHandle}`;
+        if (seen.has(sourceKey)) continue;
+        seen.add(sourceKey);
         const eventName = getTransitionEventDisplayName(
-          member, nodeById, sourceId, sourceHandle, { preferSource: sources.length > 1 },
+          canonical, nodeById, sourceId, sourceHandle, { preferSource: sources.length > 1 },
         );
         eventCounts.set(eventName, (eventCounts.get(eventName) || 0) + 1);
       }
     }
-    const targetNode = nodeById.get(edge.target);
+    const targetNode = nodeById.get(info.targetId);
     result.push({
       ...routingOwner,
-      id: `container-group-${key}`,
-      label: String(targetNode?.data?.label || targetNode?.data?.fullSkillName || edge.target),
+      id: `container-group-${info.key}`,
+      // Helper segments normally use smoothstep, which cannot show the
+      // group's target label/hover summary. Promote only the grouped *view*
+      // to the existing editable renderer; underlying helpers stay untouched.
+      ...(info.intermediateCompoundExit ? { type: "smartTransition" } : {}),
+      label: String(targetNode?.data?.label || targetNode?.data?.fullSkillName || info.targetId),
       data: {
         ...(routingOwner.data || {}),
         // Neither conditions nor assignments of one member describe the group.
@@ -216,8 +246,8 @@ export function projectContainerTransitionGroups(edges = [], nodeById = new Map(
         assign: null,
         editorGroupedTransition: true,
         editorGroupContextId: edge.source,
-        editorGroupTargetId: edge.target,
-        editorGroupMemberEdgeIds: members.map((member) => member.id),
+        editorGroupTargetId: info.targetId,
+        editorGroupMemberEdgeIds: memberEdgeIds,
         editorGroupRoutingOwnerId: routingOwner.id,
         editorGroupEventSummary: [...eventCounts]
           .map(([eventName, count]) => (count > 1 ? `${eventName} (${count})` : eventName))

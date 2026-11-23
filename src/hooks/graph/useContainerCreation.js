@@ -22,9 +22,7 @@ import { getLogicalEdgeSourceId } from "../../utils/transitionSemantics.js";
 import { cleanEventsForDeletedStates, pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion.js";
 import { isBoundaryTransitionFragment } from "../../utils/transitionVisualOwnership.js";
 import { getOverviewLayoutNodeSize } from "../../utils/layoutUtils";
-import { reorderParallelLaneIds } from "../../utils/parallelLaneOrder.js";
-
-const MIN_PARALLEL_LANE_HEIGHT = 90;
+import { getParallelLanes, reflowParallelLanes, reorderParallelLaneIds } from "../../utils/parallelLaneOrder.js";
 
 const hasOwnedNonEventConfiguration = (node) =>
   ["onEntry", "onExit", "params", "inSlots", "outSlots", "inheritedSlots"].some(
@@ -315,11 +313,6 @@ export function unwrapParallelGraph(nodes, edges, parallelId) {
   return rebuildBoundaryTransitions(orderNodesParentsFirst(cleanedOrder), semanticEdges);
 }
 
-const getParallelLanes = (allNodes, parallelId) =>
-  (allNodes || [])
-    .filter((node) => node.type === "parallelLane" && node.parentId === parallelId)
-    .sort((a, b) => Number(a.position?.y || 0) - Number(b.position?.y || 0));
-
 const makeUniqueLaneName = (requestedName, siblingNames, fallbackName) => {
   const usedNames = new Set((siblingNames || []).map((name) => String(name || "").trim()).filter(Boolean));
   const baseName = String(requestedName || "").trim() || fallbackName;
@@ -331,77 +324,6 @@ const makeUniqueLaneName = (requestedName, siblingNames, fallbackName) => {
     suffix += 1;
   }
   return `${baseName}_${suffix}`;
-};
-
-const reflowParallelLanes = (allNodes, parallelId, orderedLaneIds = null) => {
-  const parallel = (allNodes || []).find((node) => node.id === parallelId);
-  if (!parallel) return allNodes;
-
-  let lanes = getParallelLanes(allNodes, parallelId);
-  if (Array.isArray(orderedLaneIds) && orderedLaneIds.length > 0) {
-    const rank = new Map(orderedLaneIds.map((laneId, index) => [laneId, index]));
-    lanes = [...lanes].sort(
-      (a, b) => (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER),
-    );
-  }
-
-  const parallelWidth = Number(parallel.style?.width) || 420;
-  let nextY = PARALLEL_HEADER_HEIGHT;
-  const laneUpdates = new Map();
-
-  lanes.forEach((lane, index) => {
-    const laneHeight = Math.max(MIN_PARALLEL_LANE_HEIGHT, Number(lane.style?.height) || 140);
-    laneUpdates.set(lane.id, {
-      y: nextY,
-      width: parallelWidth,
-      height: laneHeight,
-      borderBottom: index < lanes.length - 1 ? "1.5px solid #0284c7" : "none",
-    });
-    nextY += laneHeight;
-  });
-
-  const parallelHeight = Math.max(PARALLEL_HEADER_HEIGHT + PARALLEL_BOTTOM_PADDING, nextY + PARALLEL_BOTTOM_PADDING);
-  const laneNames = lanes.map((lane, index) => lane.data?.label || `Lane_${index + 1}`);
-
-  return (allNodes || []).map((node) => {
-    const laneUpdate = laneUpdates.get(node.id);
-    if (laneUpdate) {
-      return {
-        ...node,
-        position: {
-          ...node.position,
-          x: 0,
-          y: laneUpdate.y,
-        },
-        width: laneUpdate.width,
-        height: laneUpdate.height,
-        expandParent: false,
-        style: {
-          ...(node.style || {}),
-          width: laneUpdate.width,
-          height: laneUpdate.height,
-          borderBottom: laneUpdate.borderBottom,
-        },
-      };
-    }
-
-    if (node.id === parallelId) {
-      return {
-        ...node,
-        height: parallelHeight,
-        style: {
-          ...(node.style || {}),
-          height: parallelHeight,
-        },
-        data: {
-          ...(node.data || {}),
-          lanes: laneNames,
-        },
-      };
-    }
-
-    return node;
-  });
 };
 
 const reorderParallelLaneSubtrees = (allNodes, parallelId, orderedLaneIds) => {
@@ -514,7 +436,12 @@ export function useContainerCreation({
           },
         };
 
-        return reflowParallelLanes([...currentNodes, newLaneNode], parallelId);
+        // Append the new branch after existing lanes. Its provisional
+        // position starts under the header and must not reorder lane 2+.
+        return reflowParallelLanes(
+          [...currentNodes, newLaneNode], parallelId,
+          [...existingLanes.map((lane) => lane.id), newLaneId],
+        );
       });
 
       if (syncEditorStateAfterCommit) {
@@ -539,15 +466,10 @@ export function useContainerCreation({
         const siblingNames = lanes.filter((lane) => lane.id !== laneId).map((lane) => lane.data?.label);
         const nextName = makeUniqueLaneName(requestedName, siblingNames, fallbackName);
 
+        if (lanes[laneIndex].data?.label === nextName) return reflowParallelLanes(currentNodes, parallelId);
         const renamed = currentNodes.map((node) =>
           node.id === laneId
-            ? {
-                ...node,
-                data: {
-                  ...(node.data || {}),
-                  label: nextName,
-                },
-              }
+            ? { ...node, data: { ...(node.data || {}), label: nextName } }
             : node,
         );
 

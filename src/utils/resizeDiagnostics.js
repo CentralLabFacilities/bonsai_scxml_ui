@@ -36,6 +36,7 @@ const dimensions = (node) =>
     ? {
         parentId: node.parentId || null,
         type: node.type,
+        extent: node.extent ?? null,
         x: finite(node.position?.x),
         y: finite(node.position?.y),
         width: finite(node.width),

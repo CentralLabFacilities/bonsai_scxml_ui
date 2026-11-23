@@ -12,7 +12,7 @@ import { isWildcardTransitionEvent } from "../../utils/transitionEvents";
 import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions, pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion";
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
 import { createEditorNodeIndex, getSlotPathFromNode, isSlotDeletionProtected, normalizeSlotPath, preserveSlotsAfterSkillDeletion, preserveSlotsAfterBindingRemoval } from "../../utils/editorGraph";
-import { PARALLEL_BOTTOM_PADDING, PARALLEL_HEADER_HEIGHT } from "../../utils/editorGeometry";
+import { reflowParallelLanes } from "../../utils/parallelLaneOrder.js";
 
 /**
  * Owns the React Flow change pipeline that bridges visual graph changes back
@@ -189,68 +189,12 @@ export function useEditorFlowChanges({
                 ? node
                 : { ...node, data: { ...node.data, events: nextEvents } };
             });
+            // Use the same commit-time lane layout as add/rename/reorder.
+            // The resize-gesture follower and content-aware release fit remain
+            // separate; nothing here runs for pointer-move changes.
             let nextNodes = cleanedNodes;
-            if (affectedParallelIds.size > 0) {
-              affectedParallelIds.forEach((parallelId) => {
-                const parallel = nextNodes.find((node) => node.id === parallelId);
-                if (!parallel) return;
-
-                const lanes = nextNodes
-                  .filter((node) => node.type === "parallelLane" && node.parentId === parallelId)
-                  .sort((a, b) => Number(a.position?.y || 0) - Number(b.position?.y || 0));
-                if (lanes.length === 0) return;
-
-                let nextY = PARALLEL_HEADER_HEIGHT;
-                const laneUpdates = new Map();
-                lanes.forEach((lane, index) => {
-                  const laneHeight = Math.max(90, Number(lane.style?.height) || 140);
-                  laneUpdates.set(lane.id, {
-                    y: nextY,
-                    height: laneHeight,
-                    borderBottom: index < lanes.length - 1 ? "1.5px solid #0284c7" : "none",
-                  });
-                  nextY += laneHeight;
-                });
-
-                const parallelHeight = nextY + PARALLEL_BOTTOM_PADDING;
-                const laneNames = lanes.map((lane, index) => lane.data?.label || `Lane_${index + 1}`);
-
-                nextNodes = nextNodes.map((node) => {
-                  const laneUpdate = laneUpdates.get(node.id);
-                  if (laneUpdate) {
-                    return {
-                      ...node,
-                      position: {
-                        ...node.position,
-                        x: 0,
-                        y: laneUpdate.y,
-                      },
-                      style: {
-                        ...(node.style || {}),
-                        width: Number(parallel.style?.width) || Number(node.style?.width) || 420,
-                        height: laneUpdate.height,
-                        borderBottom: laneUpdate.borderBottom,
-                      },
-                    };
-                  }
-
-                  if (node.id === parallelId) {
-                    return {
-                      ...node,
-                      style: {
-                        ...(node.style || {}),
-                        height: parallelHeight,
-                      },
-                      data: {
-                        ...(node.data || {}),
-                        lanes: laneNames,
-                      },
-                    };
-                  }
-
-                  return node;
-                });
-              });
+            for (const parallelId of affectedParallelIds) {
+              nextNodes = reflowParallelLanes(nextNodes, parallelId);
             }
             // Prune only the deleted source of a legacy shared exit; do not
             // discard the surviving transition merely because its first
