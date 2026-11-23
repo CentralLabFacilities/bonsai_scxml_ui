@@ -10489,9 +10489,6 @@ dialog.skill-paste-choice-overlay {
   flex: 0 0 12px;
   margin-top: 1px;
 }
-.transition-order-card:has(.transition-scope-warning) {
-  border-left-color: #f59e0b;
-}
 /* Leave room for multiple priority sections without growing the entire drawer. */
 .transition-list-step .transition-order-list {
   max-height: min(370px, 50dvh);

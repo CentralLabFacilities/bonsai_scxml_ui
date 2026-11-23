@@ -67,20 +67,23 @@ export function useEditorGraphState() {
   // Do not fit descendants, rebuild edges or change SCXML during the gesture.
   const applyEditorNodeChanges = useCallback((nodes, changes) => {
     let next = applyNodeChanges(changes, nodes);
-    for (const change of changes) {
-      if (
-        change.type !== "dimensions" ||
-        change.resizing !== true ||
-        !change.dimensions ||
-        !nodes.some((node) => node.id === change.id && node.type === "parallel")
-      )
-        continue;
-      next = followParallelResizeGesture(
-        next,
-        change.id,
-        Number(change.dimensions.width),
-        Number(change.dimensions.height),
-      );
+    // A batch can include measurements for many selected nodes. Identify
+    // resizing Parallel IDs once rather than searching the full node array
+    // separately for every dimension change (O(nodes + changes), not O(nodes * changes)).
+    const liveParallelChanges = changes.filter(
+      (change) => change.type === "dimensions" && change.resizing === true && change.dimensions,
+    );
+    if (liveParallelChanges.length > 0) {
+      const parallelIds = new Set(nodes.filter((node) => node.type === "parallel").map((node) => node.id));
+      for (const change of liveParallelChanges) {
+        if (!parallelIds.has(change.id)) continue;
+        next = followParallelResizeGesture(
+          next,
+          change.id,
+          Number(change.dimensions.width),
+          Number(change.dimensions.height),
+        );
+      }
     }
     const remeasuredIds = changes
       .filter((change) => change.type === "dimensions" && change.resizing !== true && change.dimensions)

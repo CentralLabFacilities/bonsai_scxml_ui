@@ -1,4 +1,5 @@
 import { traceResizeForContainer, traceResizeNodeMutation } from "./resizeDiagnostics.js";
+import { getParallelLanes } from "./parallelLaneOrder.js";
 import {
   COLLAPSED_CONTAINER_HEIGHT,
   COLLAPSED_CONTAINER_WIDTH,
@@ -91,9 +92,7 @@ export function followParallelResizeGesture(nodes, parallelId, width, height) {
   if (!Number.isFinite(width) || !Number.isFinite(height)) return nodes;
   const parallel = nodes.find((node) => node.id === parallelId && node.type === "parallel");
   if (!parallel) return nodes;
-  const lanes = nodes
-    .filter((node) => node.type === "parallelLane" && node.parentId === parallelId)
-    .sort((a, b) => (a.position?.y || 0) - (b.position?.y || 0));
+  const lanes = getParallelLanes(nodes, parallelId);
   if (!lanes.length) return nodes;
 
   const laneFloor = 90;
@@ -221,8 +220,9 @@ export function reconcileMeasuredParallelLanes(nodes, changedNodeIds) {
       Math.max(size.height, minimum.height),
       minimum,
     );
-    // resizeParallelLanes constructs frame objects unconditionally; don't
-    // publish identical geometry (which would trigger another measurement).
+    // resizeParallelLanes already preserves exact no-op frame identities.
+    // Keep the small tolerance for subpixel measured-size changes so React
+    // Flow cannot trigger another measurement loop.
     let changed = false;
     const sameGeometryNumber = (a, b) =>
       a === b || (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 0.05);
@@ -247,9 +247,7 @@ export function reconcileMeasuredParallelLanes(nodes, changedNodeIds) {
 }
 
 export function resizeParallelLanes(nodes, parallelId, width, height, cachedMinimum = null) {
-  const lanes = nodes
-    .filter((node) => node.parentId === parallelId && node.type === "parallelLane")
-    .sort((a, b) => Number(a.position?.y || 0) - Number(b.position?.y || 0));
+  const lanes = getParallelLanes(nodes, parallelId);
   if (lanes.length === 0) return nodes;
 
   // This is the release-time content-aware fit. The pointer hot path uses
@@ -283,8 +281,16 @@ export function resizeParallelLanes(nodes, parallelId, width, height, cachedMini
     nextY += laneHeight;
   });
 
+  // Keep unchanged React Flow nodes (and the array itself for no-op fits)
+  // referentially stable. Resize and measured-node reconciliation can revisit
+  // the same geometry several times; rebuilding all lane objects caused
+  // avoidable custom-node rerenders even when not one pixel had changed.
+  let changed = false;
   const result = nodes.map((node) => {
     if (node.id === parallelId) {
+      if (node.width === actualWidth && node.height === actualHeight &&
+          node.style?.width === actualWidth && node.style?.height === actualHeight) return node;
+      changed = true;
       return {
         ...node,
         width: actualWidth,
@@ -294,6 +300,11 @@ export function resizeParallelLanes(nodes, parallelId, width, height, cachedMini
     }
     const geometry = geometryById.get(node.id);
     if (geometry) {
+      if (node.expandParent === false && node.width === geometry.width &&
+          node.height === geometry.height && node.position?.x === 0 &&
+          node.position?.y === geometry.y && node.style?.width === geometry.width &&
+          node.style?.height === geometry.height) return node;
+      changed = true;
       return {
         ...node,
         // Lane frames cannot expand the parallel back to their previous
@@ -310,8 +321,11 @@ export function resizeParallelLanes(nodes, parallelId, width, height, cachedMini
       !parentGeometry ||
       node.type !== "compound" ||
       !(node.data?.autoParallelLaneCompound || node.className === "compound-in-lane")
-    )
-      return node;
+    ) return node;
+    if (node.width === parentGeometry.width && node.height === parentGeometry.height &&
+        node.position?.x === 0 && node.position?.y === 0 &&
+        node.style?.width === parentGeometry.width && node.style?.height === parentGeometry.height) return node;
+    changed = true;
     return {
       ...node,
       width: parentGeometry.width,
@@ -320,6 +334,7 @@ export function resizeParallelLanes(nodes, parallelId, width, height, cachedMini
       style: { ...node.style, width: parentGeometry.width, height: parentGeometry.height },
     };
   });
+  if (!changed) return nodes;
   traceResizeNodeMutation("geometry:resizeParallelLanes:output", nodes, result);
   return result;
 }

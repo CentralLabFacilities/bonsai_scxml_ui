@@ -34,27 +34,3 @@ export async function inspectWorkflowForEditorSource({ src, directories = [], cu
 export async function projectWorkflowInspectionForEditor(inspection, { fetchSkillData, getNodeId }) {
   return await parseScxmlFile(inspection?.content || "", fetchSkillData, getNodeId, inspection?.workflow || null);
 }
-
-/** Resolve/inspect and immediately project a workflow into the legacy editor graph. */
-export async function loadWorkflowForEditor({
-  src,
-  directories = [],
-  currentFilePath = null,
-  fetchSkillData,
-  getNodeId,
-}) {
-  const inspection = await inspectWorkflowForEditorSource({
-    src,
-    directories,
-    currentFilePath,
-  });
-  const parsed = await projectWorkflowInspectionForEditor(inspection, {
-    fetchSkillData,
-    getNodeId,
-  });
-
-  return {
-    ...inspection,
-    parsed,
-  };
-}
