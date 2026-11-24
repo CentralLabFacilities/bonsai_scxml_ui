@@ -1,5 +1,17 @@
-import { useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FiFolder, FiPause, FiPlay, FiRotateCcw, FiSkipBack, FiSkipForward, FiX } from "react-icons/fi";
+
+// Sorted global log indexes; find the historical cursor without scanning the
+// entire filtered log on every playback tick.
+const lastIndexAtOrBefore = (indices, cursor) => {
+  let low = 0, high = indices.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (indices[mid] <= cursor) low = mid + 1;
+    else high = mid;
+  }
+  return low - 1;
+};
 
 export default function RuntimeLogPlayer({
   runtimePlayback,
@@ -16,10 +28,41 @@ export default function RuntimeLogPlayer({
   onRuntimeSeek,
   onRuntimeClear,
   onRuntimeDelayChange,
+  onRuntimeResumeAutofocus,
+  onRuntimeSelectLane,
 }) {
   const runtimeLogInputRef = useRef(null);
   const loadRuntimeLogRef = useRef(onLoadRuntimeLog);
   loadRuntimeLogRef.current = onLoadRuntimeLog;
+  const [expandedLanes, setExpandedLanes] = useState(() => new Set());
+  const [fileReadError, setFileReadError] = useState("");
+  const [showTimeline, setShowTimeline] = useState(false);
+  const [timelineFollowing, setTimelineFollowing] = useState(true);
+  const [timelineAnchor, setTimelineAnchor] = useState(null);
+  const [laneFilter, setLaneFilter] = useState("");
+  const [subFilter, setSubFilter] = useState("");
+  const timelineListRef = useRef(null);
+  const steps = runtimePlayback?.steps || [];
+  const stepScopes = runtimePlayback?.stepScopes || [];
+  const laneOptions = useMemo(() => Array.from(new Set(stepScopes.map((scope) => scope?.laneName).filter(Boolean))).sort(), [stepScopes]);
+  const subOptions = useMemo(() => Array.from(new Set(steps.map((step) => step?.tabTitle).filter(Boolean))).sort(), [steps]);
+  const filteredIndices = useMemo(() => {
+    const result = [];
+    for (let index = 0; index < steps.length; index += 1) {
+      if ((!laneFilter || stepScopes[index]?.laneName === laneFilter) &&
+          (!subFilter || steps[index]?.tabTitle === subFilter)) result.push(index);
+    }
+    return result;
+  }, [steps, stepScopes, laneFilter, subFilter]);
+  const anchor = timelineFollowing ? (runtimePlayback?.started ? runtimePlayback.stepIndex : 0)
+    : (timelineAnchor ?? runtimePlayback?.stepIndex ?? 0);
+  const filteredPosition = lastIndexAtOrBefore(filteredIndices, anchor);
+  const visibleIndices = filteredIndices.slice(Math.max(0, filteredPosition - 74), filteredPosition + 1);
+  useEffect(() => {
+    if (!showTimeline || !timelineFollowing) return;
+    const node = timelineListRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [showTimeline, timelineFollowing, anchor, laneFilter, subFilter]);
   const runButton = onOpenRuntimeCommander && (
     <button
       type="button"
@@ -47,16 +90,21 @@ export default function RuntimeLogPlayer({
           if (!file || replayDisabled) return;
 
           try {
+            setFileReadError("");
             const text = await file.text();
             loadRuntimeLogRef.current?.(text, file.name);
           } catch (error) {
             console.error("Could not read runtime log:", error);
+            setFileReadError(`Could not read runtime log: ${String(error?.message || error)}`);
           }
         }}
       />
 
       {!runtimePlayback?.loaded ? (
-        <div className="runtime-launch-controls" hidden={isDraggingNode || isRunPanelOpen}>
+        <div className="runtime-launch-wrapper" hidden={isDraggingNode || isRunPanelOpen}>
+          {(fileReadError || runtimePlayback?.error) &&
+            <p className="runtime-log-error" role="alert">{fileReadError || runtimePlayback.error}</p>}
+          <div className="runtime-launch-controls">
           {runButton}
           <button
             type="button"
@@ -68,6 +116,7 @@ export default function RuntimeLogPlayer({
             <FiFolder />
             <span>Load log</span>
           </button>
+          </div>
         </div>
       ) : (
         <div
@@ -76,6 +125,7 @@ export default function RuntimeLogPlayer({
           aria-label="Runtime log playback"
           hidden={isDraggingNode || isRunPanelOpen}
         >
+          {fileReadError && <p className="runtime-log-error" role="alert">{fileReadError}</p>}
           <div className="runtime-log-player-header">
             {runButton}
             <button
@@ -114,6 +164,16 @@ export default function RuntimeLogPlayer({
             </button>
           </div>
 
+          {runtimePlayback.graphStale && <div className="runtime-log-stale" role="alert">
+            The editor's semantic graph changed. Reload this log to refresh Replay's transition and slot mapping.
+          </div>}
+          {runtimePlayback.finished && <div className="runtime-log-replay-finished" role="status">Replay finished</div>}
+          {!runtimePlayback.autofocus && runtimePlayback.started && (
+            <div className="runtime-replay-autofocus">
+              <span>Autofocus suspended</span>
+              <button type="button" onClick={onRuntimeResumeAutofocus}>Resume Autofocus</button>
+            </div>
+          )}
           {!runtimePlayback.started && runtimePlayback.stepCount > 0 && (
             <div className="runtime-log-trace-overview">
               {"Executed route highlighted \u00b7 press Play to follow it step by step"}
@@ -138,6 +198,101 @@ export default function RuntimeLogPlayer({
             </div>
           )}
 
+
+          {runtimePlayback.parallel && (
+            <section className="runtime-parallel-lanes runtime-replay-lanes" aria-label={`Replay ${runtimePlayback.parallel.name} lanes`}>
+              <div className="runtime-parallel-lanes-header">
+                <strong>{runtimePlayback.parallel.name}</strong>
+                <small>Recorded transitions</small>
+              </div>
+              <button type="button"
+                className={`runtime-lane-follow${!runtimePlayback.followedLane ? " selected" : ""}`}
+                aria-pressed={!runtimePlayback.followedLane}
+                onClick={() => onRuntimeSelectLane?.(null, null)} disabled={runtimePlayback.graphStale}>
+                <span>Overview</span><span>All lanes</span>
+              </button>
+              {runtimePlayback.parallel.lanes.map((lane) => {
+                const selected = runtimePlayback.followedLane?.parallelKey === runtimePlayback.parallel.key &&
+                  runtimePlayback.followedLane?.laneId === lane.id;
+                const expanded = expandedLanes.has(lane.id);
+                return <div key={lane.id} className="runtime-replay-lane-item">
+                  <div className="runtime-parallel-lane-row">
+                    <button type="button" className={`runtime-lane-follow${selected ? " selected" : ""}`}
+                      aria-pressed={selected}
+                      onClick={() => onRuntimeSelectLane?.(runtimePlayback.parallel.key, lane.id)} disabled={runtimePlayback.graphStale}>
+                      <span>{lane.name}<small>{lane.skill}</small></span>
+                      <span>{lane.uncertain ? "Last confirmed · uncertain" :
+                        lane.confirmed ? "Last target" : "Awaiting update"}</span>
+                    </button>
+                    <button type="button" className="runtime-lane-expand"
+                      aria-label={`${expanded ? "Collapse" : "Expand"} ${lane.name}`}
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedLanes((current) => {
+                        const next = new Set(current);
+                        if (expanded) next.delete(lane.id); else next.add(lane.id);
+                        return next;
+                      })}>
+                      {expanded ? "−" : "+"}
+                    </button>
+                  </div>
+                  {expanded && <div className="runtime-lane-hierarchy">
+                    {(lane.hierarchy || []).map((entry) => <div key={entry.id}>{entry.type}: {entry.name}</div>)}
+                    <div>{lane.skill}</div>
+                  </div>}
+                </div>;
+              })}
+            </section>
+          )}
+
+          <div className="runtime-replay-timeline-toggle">
+            <button type="button" onClick={() => setShowTimeline((shown) => !shown)}
+              aria-expanded={showTimeline}>{showTimeline ? "Hide" : "Show"} transition timeline</button>
+            {showTimeline && !timelineFollowing && <button type="button" onClick={() => {
+              setTimelineFollowing(true); setTimelineAnchor(null);
+            }}>Return to Playhead</button>}
+          </div>
+          {showTimeline && <div className="runtime-replay-timeline-panel">
+            <div className="runtime-replay-timeline-filters">
+              <label>Lane <select value={laneFilter} onChange={(event) => setLaneFilter(event.target.value)}>
+                <option value="">All lanes</option>
+                {laneOptions.map((lane) => <option key={lane} value={lane}>{lane}</option>)}
+              </select></label>
+              <label>Sub-SM <select value={subFilter} onChange={(event) => setSubFilter(event.target.value)}>
+                <option value="">All sub-SMs</option>
+                {subOptions.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select></label>
+            </div>
+            <div className="runtime-replay-event-list" ref={timelineListRef} onScroll={(event) => {
+              if (timelineFollowing && event.currentTarget.scrollTop + event.currentTarget.clientHeight <
+                event.currentTarget.scrollHeight - 14) {
+                setTimelineFollowing(false);
+                setTimelineAnchor(runtimePlayback.stepIndex);
+              }
+            }}>
+              {filteredPosition >= 75 && <button type="button" className="runtime-replay-more"
+                onClick={() => {setTimelineFollowing(false);setTimelineAnchor(Math.max(0, anchor - 75));}}>
+                Earlier events
+              </button>}
+              {visibleIndices.map((index) => {
+                const step = steps[index];
+                return <button type="button" key={`${index}:${step.line}`}
+                  className={`runtime-replay-event${runtimePlayback.started && index === runtimePlayback.stepIndex ? " selected" : ""}`}
+                  aria-current={runtimePlayback.started && index === runtimePlayback.stepIndex ? "step" : undefined}
+                  onClick={() => {
+                    setTimelineFollowing(false);
+                    setTimelineAnchor(index);
+                    onRuntimeSeek?.(index);
+                  }} disabled={runtimePlayback.graphStale}>
+                  <span>{index + 1}. {step.event || "Transition"}: {step.source} → {step.target}</span>
+                  <small>{step.timestamp} · {stepScopes[index]?.laneName || "Global"} · {step.tabTitle || "SCXML"}</small>
+                </button>;
+              })}
+              {!visibleIndices.length && <span className="runtime-replay-empty-filter">No recorded events match these filters.</span>}
+              {!timelineFollowing && anchor < runtimePlayback.stepIndex && <button type="button" className="runtime-replay-more"
+                onClick={() => setTimelineAnchor(Math.min(runtimePlayback.stepIndex, anchor + 75))}>Later events</button>}
+            </div>
+          </div>}
+
           {runtimePlayback.stepCount > 0 && (
             <div className="runtime-log-timeline">
               <div className="runtime-log-timeline-labels">
@@ -153,6 +308,7 @@ export default function RuntimeLogPlayer({
                 step={1}
                 value={runtimePlayback.started ? runtimePlayback.stepIndex : 0}
                 onChange={(event) => onRuntimeSeek?.(Number(event.target.value))}
+                disabled={runtimePlayback.graphStale}
                 aria-label="Runtime transition timeline"
                 title="Click or drag to jump to a transition"
               />
@@ -163,15 +319,15 @@ export default function RuntimeLogPlayer({
             <button
               type="button"
               onClick={onRuntimeRestart}
-              disabled={runtimePlayback.stepCount === 0}
-              title="Start from beginning"
+              disabled={runtimePlayback.stepCount === 0 || runtimePlayback.graphStale}
+              title="Restart from first recorded transition (paused)"
             >
               <FiRotateCcw />
             </button>
             <button
               type="button"
               onClick={onRuntimePrevious}
-              disabled={runtimePlayback.stepCount === 0 || !runtimePlayback.started || runtimePlayback.stepIndex <= 0}
+              disabled={runtimePlayback.graphStale || runtimePlayback.stepCount === 0 || !runtimePlayback.started || runtimePlayback.stepIndex <= 0}
               title="Previous transition"
             >
               <FiSkipBack />
@@ -180,7 +336,7 @@ export default function RuntimeLogPlayer({
               type="button"
               className="runtime-log-play-button"
               onClick={onRuntimePlayPause}
-              disabled={runtimePlayback.stepCount === 0}
+              disabled={runtimePlayback.stepCount === 0 || runtimePlayback.finished || runtimePlayback.graphStale}
               title={runtimePlayback.isPlaying ? "Pause" : "Play"}
             >
               {runtimePlayback.isPlaying ? <FiPause /> : <FiPlay />}
@@ -189,6 +345,7 @@ export default function RuntimeLogPlayer({
               type="button"
               onClick={onRuntimeNext}
               disabled={
+                runtimePlayback.graphStale ||
                 runtimePlayback.stepCount === 0 ||
                 !runtimePlayback.started ||
                 runtimePlayback.stepIndex >= runtimePlayback.stepCount - 1

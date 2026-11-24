@@ -1328,6 +1328,9 @@ function AppContent() {
     seekRuntimePlayback,
     stepRuntimePlayback,
     setRuntimePlaybackDelay,
+    suspendReplayAutofocus,
+    resumeReplayAutofocus,
+    selectReplayLane,
   } = useRuntimeReplay({
     tabs,
     activeTabId,
@@ -1345,6 +1348,13 @@ function AppContent() {
     canvasReadyIdentity,
     isCanvasPlacementReady,
   });
+
+  // A genuine user camera gesture suspends either current execution source.
+  // Programmatic fitView/sub-SM navigation is excluded by EditorCanvas.
+  const suspendActiveRuntimeAutofocus = useCallback(() => {
+    suspendLiveAutofocus();
+    suspendReplayAutofocus();
+  }, [suspendLiveAutofocus, suspendReplayAutofocus]);
 
   const modeAvailability = runtimeModeAvailability({
     liveStatus: liveRuntimeControl.status,
@@ -2855,7 +2865,7 @@ function AppContent() {
               handleNodeDrag={handleNodeDrag}
               handleNodeDragStop={handleNodeDragStop}
               runtimePlayback={runtimePlayback}
-              onUserViewportMove={suspendLiveAutofocus}
+              onUserViewportMove={suspendActiveRuntimeAutofocus}
               runtimeCommanderOpen={isRuntimeCommanderOpen}
               runDisabled={!modeAvailability.canEnterRun}
               replayDisabled={!modeAvailability.canEnterReplay}
@@ -2871,6 +2881,8 @@ function AppContent() {
               onRuntimeSeek={seekRuntimePlayback}
               onRuntimeClear={handleClearRuntimeLog}
               onRuntimeDelayChange={setRuntimePlaybackDelay}
+              onRuntimeResumeAutofocus={resumeReplayAutofocus}
+              onRuntimeSelectLane={selectReplayLane}
             />
           </div>
           <RunLogPanel session={runLogSession} />

@@ -12882,3 +12882,107 @@ dialog.container-delete-dialog-overlay::backdrop {
   stroke-dasharray: 8 5;
   opacity: 0.65;
 }
+
+/* Runtime C: arbitrary typed events and optional suggestions share one control. */
+.runtime-commander-event-entry {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+  min-width: 0;
+}
+.runtime-commander-event-entry > .ui-input { flex: 1 1 180px; min-width: 0; }
+.runtime-commander-event-entry .runtime-commander-event-picker { flex: 0 0 auto; width: min(155px, 38%); }
+.runtime-commander-event-entry .runtime-commander-event-select { height: 100%; }
+@media (max-width: 650px) {
+  .runtime-commander-event-entry { flex-wrap: wrap; }
+  .runtime-commander-event-entry .runtime-commander-event-picker { flex: 1 1 100%; width: 100%; }
+}
+
+/* Runtime C: compact offline Replay timeline and shared lane-follow controls.
+   Keep the event-list window bounded for large logs and preserve user scroll. */
+.runtime-launch-wrapper {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: grid;
+  gap: 5px;
+  justify-items: center;
+}
+.runtime-launch-wrapper[hidden] { display: none; }
+.runtime-launch-wrapper .runtime-launch-controls { position: static; transform: none; }
+.runtime-log-error {
+  max-width: min(620px, calc(100vw - 48px));
+  padding: 8px 12px;
+  border: 1px solid #fca5a5;
+  background: #fef2f2;
+  border-radius: 6px;
+  color: #991b1b;
+  font-size: 12px;
+}
+.runtime-log-replay-finished, .runtime-replay-autofocus {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.runtime-log-replay-finished { color: #047857; font-weight: 650; }
+.runtime-replay-autofocus { color: #92400e; }
+.runtime-replay-autofocus button,
+.runtime-replay-timeline-toggle button,
+.runtime-replay-more {
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  padding: 4px 8px;
+  background: #fff;
+  color: #334155;
+  font-size: 11px;
+  cursor: pointer;
+}
+.runtime-replay-lanes { margin: 8px 10px; }
+.runtime-replay-lanes .runtime-lane-expand { width: 28px; flex: 0 0 28px; }
+.runtime-replay-timeline-toggle {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-top: 1px solid #e2e8f0;
+}
+.runtime-replay-timeline-panel { padding: 6px 10px; }
+.runtime-replay-timeline-filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 6px; }
+.runtime-replay-timeline-filters label { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; }
+.runtime-replay-timeline-filters select { max-width: 175px; padding: 4px; border: 1px solid #cbd5e1; border-radius: 5px; }
+.runtime-replay-event-list { display: grid; max-height: 175px; overflow-y: auto; overscroll-behavior: contain; }
+.runtime-replay-event {
+  display: grid;
+  gap: 2px;
+  padding: 5px 7px;
+  border: 0;
+  border-bottom: 1px solid #e2e8f0;
+  background: #fff;
+  color: #334155;
+  text-align: left;
+  font-size: 11px;
+  cursor: pointer;
+}
+.runtime-replay-event > span { overflow-wrap: anywhere; }
+.runtime-replay-event small { color: #64748b; }
+.runtime-replay-event.selected { background: #eff6ff; border-left: 3px solid #2563eb; }
+.runtime-replay-more, .runtime-replay-empty-filter { margin: 5px; justify-self: center; }
+
+.runtime-log-stale {
+  padding: 8px 12px;
+  border-bottom: 1px solid #f59e0b;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12px;
+}
+
+.react-flow__edge.runtime-replay-uncertain-edge .react-flow__edge-path {
+  stroke-dasharray: 8 5;
+  opacity: 0.65;
+}

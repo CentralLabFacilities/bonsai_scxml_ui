@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getSlotPathFromNode, normalizeSlotPath } from "../../utils/editorGraph";
+import { buildOfflineParallelFrames } from "../../utils/runtimeParallelContexts";
 import { buildRuntimeReplayContexts } from "../../utils/runtimeReplayContexts";
-import { parseRuntimeLogForReplay, prepareRuntimeReplayCacheForReplay } from "../../utils/runtimeRust";
+import { parseRuntimeLogForReplay, prepareRuntimeReplayCacheForReplay, replayContextSignature } from "../../utils/runtimeRust";
 
 const EMPTY_RUNTIME_SET = new Set();
 const EMPTY_RUNTIME_STEPS = [];
@@ -26,53 +27,15 @@ const hashRuntimeReplayValue = (seed, value) => {
   return hash >>> 0;
 };
 
-const buildRuntimeReplayCacheKey = (text, contexts = []) => {
-  let hash = 2166136261;
-  hash = hashRuntimeReplayValue(hash, text);
-
-  (contexts || []).forEach((context) => {
-    hash = hashRuntimeReplayValue(hash, context.tabId);
-    hash = hashRuntimeReplayValue(hash, context.parentTabId);
-    hash = hashRuntimeReplayValue(hash, (context.suffixParts || []).join("#"));
-    (context.nodes || []).forEach((node) => {
-      hash = hashRuntimeReplayValue(hash, node.id);
-      hash = hashRuntimeReplayValue(hash, node.type);
-      hash = hashRuntimeReplayValue(hash, node.parentId);
-      hash = hashRuntimeReplayValue(hash, node.data?.fullSkillName);
-      hash = hashRuntimeReplayValue(hash, node.data?.label);
-      hash = hashRuntimeReplayValue(hash, JSON.stringify(node.data?.inSlots || []));
-      hash = hashRuntimeReplayValue(hash, JSON.stringify(node.data?.outSlots || []));
-    });
-    (context.edges || []).forEach((edge) => {
-      hash = hashRuntimeReplayValue(hash, edge.id);
-      hash = hashRuntimeReplayValue(hash, edge.source);
-      hash = hashRuntimeReplayValue(hash, edge.target);
-      hash = hashRuntimeReplayValue(hash, edge.sourceHandle);
-      hash = hashRuntimeReplayValue(hash, edge.targetHandle);
-      hash = hashRuntimeReplayValue(hash, edge.data?.event);
-      hash = hashRuntimeReplayValue(hash, edge.data?.path);
-      hash = hashRuntimeReplayValue(hash, edge.data?.access);
-    });
-    (context.slotNodes || []).forEach((node) => {
-      hash = hashRuntimeReplayValue(hash, node.id);
-      hash = hashRuntimeReplayValue(hash, node.data?.path);
-      hash = hashRuntimeReplayValue(hash, node.data?.label);
-    });
-    (context.slotEdges || []).forEach((edge) => {
-      hash = hashRuntimeReplayValue(hash, edge.id);
-      hash = hashRuntimeReplayValue(hash, edge.source);
-      hash = hashRuntimeReplayValue(hash, edge.target);
-      hash = hashRuntimeReplayValue(hash, edge.data?.path);
-      hash = hashRuntimeReplayValue(hash, edge.data?.access);
-      hash = hashRuntimeReplayValue(hash, edge.data?.slotKey);
-    });
-    (context.globalDataModel || []).forEach((entry) => {
-      hash = hashRuntimeReplayValue(hash, entry?.id);
-      hash = hashRuntimeReplayValue(hash, entry?.expr);
-    });
-  });
-
-  return `${text.length}:${hash.toString(16)}`;
+// The cache must use exactly the semantic context sent to Rust. A separate
+// hand-maintained list omitted transition provenance, slot indices and clone
+// identity, causing stale results after a graph edit. Hashing is only an LRU
+// lookup optimization: the complete signature is checked before reuse.
+const buildRuntimeReplayCacheIdentity = (text, contexts = []) => {
+  const signature = replayContextSignature(contexts);
+  let hash = hashRuntimeReplayValue(2166136261, text);
+  hash = hashRuntimeReplayValue(hash, signature);
+  return { key: `${text.length}:${signature.length}:${hash.toString(16)}`, signature };
 };
 
 const appendRuntimeClass = (className, nextClass) => {
@@ -115,15 +78,29 @@ export function useRuntimeReplay({
   const [runtimeStarted, setRuntimeStarted] = useState(false);
   const [runtimeTraceNeedsFit, setRuntimeTraceNeedsFit] = useState(false);
   const [runtimePlaying, setRuntimePlaying] = useState(false);
+  const [runtimeFinished, setRuntimeFinished] = useState(false);
+  const [runtimeError, setRuntimeError] = useState("");
+  const [runtimeGraphStale, setRuntimeGraphStale] = useState(false);
+  const [runtimeAutofocus, setRuntimeAutofocus] = useState(true);
+  const [runtimeFollowLane, setRuntimeFollowLane] = useState(null);
   const [runtimePlaybackDelay, setRuntimePlaybackDelay] = useState(800);
   const [runtimeChangesPanelOpen, setRuntimeChangesPanelOpen] = useState(false);
   const [runtimeFocusRequest, setRuntimeFocusRequest] = useState(0);
+  const explicitReplayFocusRef = useRef(false);
   const runtimeFocusHandledRef = useRef(-1);
   const runtimeFocusOwnerRef = useRef(null);
   const runtimeTraceOwnerRef = useRef(null);
   const runtimeReplayContextsRef = useRef([]);
   const runtimeReplayCacheStoreRef = useRef(new Map());
   const runtimeLoadRequestRef = useRef(0);
+  const preparedGraphSignatureRef = useRef(null);
+  const previousParallelKeyRef = useRef(null);
+  const lastFocusedLaneTargetRef = useRef(null);
+  const previousActiveTabIdRef = useRef(activeTabId);
+  const programmaticTabRef = useRef(null);
+  const focusTabTargetRef = useRef(null);
+  const decoratedNodeCacheRef = useRef(new Map());
+  const decoratedEdgeCacheRef = useRef(new Map());
 
   const runtimeReplayContexts = useMemo(
     () =>
@@ -141,11 +118,26 @@ export function useRuntimeReplay({
     runtimeReplayContextsRef.current = runtimeReplayContexts;
   }, [runtimeReplayContexts]);
 
+  // Semantic graph edits invalidate Rust's prepared resolution; visual-only
+  // drags do not. Debounce the signature check so large-graph dragging cannot
+  // serialize every node and edge on every pointer move.
+  useEffect(() => {
+    if (!runtimeLog || !runtimeReplayCache || !preparedGraphSignatureRef.current) return undefined;
+    const timer = window.setTimeout(() => {
+      const changed = replayContextSignature(runtimeReplayContexts) !== preparedGraphSignatureRef.current;
+      setRuntimeGraphStale(changed);
+      if (changed) setRuntimePlaying(false);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [runtimeReplayContexts, runtimeLog, runtimeReplayCache]);
+
   const handleLoadRuntimeLog = useCallback(
     async (text, fileName = "runtime.log") => {
       const requestId = runtimeLoadRequestRef.current + 1;
       runtimeLoadRequestRef.current = requestId;
       setRuntimePlaying(false);
+      setRuntimeFinished(false);
+      setRuntimeError("");
       setRuntimePreparation({
         fileName,
         phase: "Reading runtime log…",
@@ -162,8 +154,9 @@ export function useRuntimeReplay({
         if (runtimeLoadRequestRef.current !== requestId) return;
 
         const contexts = runtimeReplayContextsRef.current || [];
-        const cacheKey = buildRuntimeReplayCacheKey(text, contexts);
-        const cached = runtimeReplayCacheStoreRef.current.get(cacheKey);
+        const { key: cacheKey, signature } = buildRuntimeReplayCacheIdentity(text, contexts);
+        const candidate = runtimeReplayCacheStoreRef.current.get(cacheKey);
+        const cached = candidate?.text === text && candidate?.signature === signature ? candidate : null;
 
         let parsed;
         let prepared;
@@ -211,7 +204,12 @@ export function useRuntimeReplay({
           if (runtimeLoadRequestRef.current !== requestId) return;
 
           const store = runtimeReplayCacheStoreRef.current;
-          store.set(cacheKey, { log: parsed, cache: prepared });
+          // Retaining the full raw text guarantees collision-free cache
+          // verification. Do not retain multi-megabyte logs indefinitely just
+          // for a fast reload; large traces can be re-prepared on demand.
+          if (text.length <= 8 * 1024 * 1024) {
+            store.set(cacheKey, { text, signature, log: parsed, cache: prepared });
+          }
           // Keep a small LRU-like in-memory cache. Re-loading a recent
           // trace against the same graph becomes effectively instant
           // without allowing large ui_logs to accumulate indefinitely.
@@ -223,10 +221,18 @@ export function useRuntimeReplay({
 
         if (runtimeLoadRequestRef.current !== requestId) return;
 
+        preparedGraphSignatureRef.current = signature;
+        setRuntimeGraphStale(false);
         setRuntimeLog(parsed);
         setRuntimeReplayCache(prepared);
         setRuntimeStepIndex(0);
         setRuntimeStarted(false);
+        runtimeFocusHandledRef.current = -1;
+        explicitReplayFocusRef.current = false;
+        setRuntimeAutofocus(true);
+        setRuntimeFollowLane(null);
+        previousParallelKeyRef.current = null;
+        lastFocusedLaneTargetRef.current = null;
         setRuntimeTraceNeedsFit(true);
         setRuntimePlaying(false);
         setRuntimeChangesPanelOpen(true);
@@ -234,6 +240,13 @@ export function useRuntimeReplay({
       } catch (error) {
         console.error("Failed to prepare runtime replay", error);
         if (runtimeLoadRequestRef.current === requestId) {
+          // Never silently leave an older replay displayed after failing to
+          // load a different log. Surface the failure to the user.
+          setRuntimeError(`Could not load replay: ${String(error?.message || error)}`);
+          preparedGraphSignatureRef.current = null;
+          setRuntimeGraphStale(false);
+          setRuntimeLog(null);
+          setRuntimeReplayCache(null);
           setRuntimePreparation(null);
         }
       }
@@ -244,6 +257,15 @@ export function useRuntimeReplay({
   const handleClearRuntimeLog = useCallback(() => {
     runtimeLoadRequestRef.current += 1;
     setRuntimePlaying(false);
+    setRuntimeFinished(false);
+    setRuntimeError("");
+    setRuntimeFollowLane(null);
+    preparedGraphSignatureRef.current = null;
+    setRuntimeGraphStale(false);
+    decoratedNodeCacheRef.current = new Map();
+    decoratedEdgeCacheRef.current = new Map();
+    runtimeFocusHandledRef.current = -1;
+    explicitReplayFocusRef.current = false;
     setRuntimeStepIndex(0);
     setRuntimeStarted(false);
     setRuntimeTraceNeedsFit(false);
@@ -254,25 +276,81 @@ export function useRuntimeReplay({
 
   useEffect(() => {
     const stepCount = runtimeLog?.steps?.length || 0;
-    if (!runtimePlaying || stepCount === 0) return undefined;
+    if (!runtimePlaying || runtimeGraphStale || stepCount === 0) return undefined;
 
     const timer = window.setTimeout(() => {
       if (runtimeStepIndex >= stepCount - 1) {
         setRuntimePlaying(false);
+        setRuntimeFinished(true);
         return;
       }
 
-      setRuntimeStepIndex(runtimeStepIndex + 1);
-      setRuntimeFocusRequest((value) => value + 1);
+      const nextIndex = runtimeStepIndex + 1;
+      setRuntimeStepIndex(nextIndex);
+      if (nextIndex >= stepCount - 1) {
+        setRuntimePlaying(false);
+        setRuntimeFinished(true);
+      }
+      if (runtimeAutofocus) setRuntimeFocusRequest((value) => value + 1);
     }, runtimePlaybackDelay);
 
     return () => window.clearTimeout(timer);
-  }, [runtimeLog, runtimePlaying, runtimeStepIndex, runtimePlaybackDelay]);
+  }, [runtimeLog, runtimePlaying, runtimeGraphStale, runtimeStepIndex, runtimePlaybackDelay, runtimeAutofocus]);
 
   // Runtime resolution is intentionally prepared once when the log is
   // loaded. Playback, timeline scrubbing and value rendering read from this
   // cache rather than re-resolving the full trace on every render.
   const resolvedRuntimeSteps = runtimeReplayCache?.resolvedSteps || EMPTY_RUNTIME_STEPS;
+  const offlineParallelTimeline = useMemo(
+    () => buildOfflineParallelFrames(resolvedRuntimeSteps, runtimeReplayCache?.contexts || []),
+    [resolvedRuntimeSteps, runtimeReplayCache],
+  );
+  const activeReplayParallel = runtimeStarted
+    ? offlineParallelTimeline.frames[Math.min(runtimeStepIndex, offlineParallelTimeline.frames.length - 1)] || null
+    : null;
+  const activeReplayLane = activeReplayParallel?.lanes.find((lane) => lane.id === runtimeFollowLane?.laneId &&
+    activeReplayParallel.key === runtimeFollowLane?.parallelKey) || null;
+
+  const lastExecutionParallelRef = useRef(null);
+  useEffect(() => {
+    if (!runtimeStarted) return;
+    const key = activeReplayParallel?.key || null;
+    if (lastExecutionParallelRef.current && lastExecutionParallelRef.current !== key &&
+        runtimeFollowLane?.parallelKey === lastExecutionParallelRef.current) {
+      setRuntimeFollowLane(null);
+    }
+    lastExecutionParallelRef.current = key;
+  }, [runtimeStarted, activeReplayParallel?.key, runtimeFollowLane]);
+
+  // A manual SCXML tab switch is also a deliberate suspension. Programmatic
+  // navigation into a followed sourced sub-SM may change tabs without it.
+  useEffect(() => {
+    if (previousActiveTabIdRef.current !== activeTabId) {
+      if (runtimeLog && programmaticTabRef.current !== activeTabId) {
+        setRuntimeAutofocus(false);
+        setRuntimeTraceNeedsFit(false);
+      }
+      previousActiveTabIdRef.current = activeTabId;
+      programmaticTabRef.current = null;
+    }
+  }, [activeTabId, runtimeLog]);
+
+  const suspendReplayAutofocus = useCallback(() => {
+    setRuntimeAutofocus(false);
+    setRuntimeTraceNeedsFit(false);
+  }, []);
+  const resumeReplayAutofocus = useCallback(() => {
+    setRuntimeAutofocus(true);
+    explicitReplayFocusRef.current = true;
+    setRuntimeFocusRequest((value) => value + 1);
+  }, []);
+  const selectReplayLane = useCallback((parallelKey, laneId) => {
+    if (runtimeGraphStale) return;
+    setRuntimeFollowLane(parallelKey && laneId ? { parallelKey, laneId } : null);
+    setRuntimeAutofocus(true);
+    explicitReplayFocusRef.current = true;
+    setRuntimeFocusRequest((value) => value + 1);
+  }, [runtimeGraphStale]);
   const runtimeSlotTimeline = runtimeReplayCache?.slotTimeline || {
     snapshots: [],
     samples: [],
@@ -332,7 +410,8 @@ export function useRuntimeReplay({
   // Before playback starts, frame the complete route once so loading a log
   // immediately presents the execution trace rather than the previous view.
   useEffect(() => {
-    if (!runtimeLog || runtimeStarted || runtimePlaying || !runtimeTraceNeedsFit || runtimeTraceNodeIds.size === 0) {
+    if (!runtimeLog || runtimeStarted || runtimePlaying || !runtimeAutofocus ||
+        !runtimeTraceNeedsFit || runtimeTraceNodeIds.size === 0) {
       return undefined;
     }
 
@@ -368,6 +447,7 @@ export function useRuntimeReplay({
     runtimeStarted,
     runtimePlaying,
     runtimeTraceNeedsFit,
+    runtimeAutofocus,
     runtimeTraceNodeIds,
     visibleNodes,
     fitView,
@@ -377,7 +457,7 @@ export function useRuntimeReplay({
   ]);
 
   useEffect(() => {
-    if (!activeRuntimeStep) return undefined;
+    if (!activeRuntimeStep || !runtimeAutofocus) return undefined;
     // Any playback/seek focus supersedes the pending whole-trace fit.
     // Prevent the two RAF animations from running one after the other.
     if (runtimeFocusHandledRef.current === runtimeFocusRequest) {
@@ -389,35 +469,62 @@ export function useRuntimeReplay({
       runtimeFocusOwnerRef.current = request;
     }
     if (getActiveDocumentIdentity && request.identity !== getActiveDocumentIdentity()) {
-      runtimeFocusHandledRef.current = runtimeFocusRequest;
-      return undefined;
+      if (focusTabTargetRef.current === activeTabId) {
+        // The requested programmatic sub-SM tab has now mounted; take its
+        // actual document identity before waiting for canvas placement.
+        request.identity = getActiveDocumentIdentity();
+      } else {
+        runtimeFocusHandledRef.current = runtimeFocusRequest;
+        return undefined;
+      }
     }
 
     // Follow runtime execution into a sub-state-machine only when that
     // sub-SM already has an open editor tab. Closed sub-SMs are resolved
     // to their visible wrapper node by the runtime resolver and stay in-place.
-    if (activeRuntimeStep.tabId && activeRuntimeStep.tabId !== activeTabId) {
-      switchTab(activeRuntimeStep.tabId);
+    const focusTabId = activeReplayParallel?.tabId || activeRuntimeStep.tabId;
+    if (focusTabId && focusTabId !== activeTabId) {
+      programmaticTabRef.current = focusTabId;
+      focusTabTargetRef.current = focusTabId;
+      switchTab(focusTabId);
       request.identity = getActiveDocumentIdentity?.();
       return undefined;
     }
     if (isCanvasPlacementReady && !isCanvasPlacementReady(request.identity)) return undefined;
 
     const visibleNodeIds = new Set(visibleNodes.map((node) => node.id));
-    const followNodeIds = [
-      runtimeDisplayEdge?.source,
-      runtimeDisplayEdge?.target,
-      activeRuntimeStep.sourceNodeId,
-      activeRuntimeStep.targetNodeId,
-    ].filter((nodeId, index, allIds) =>
+    const activeParallelChanged = (activeReplayParallel?.key || null) !== previousParallelKeyRef.current;
+    const followNodeIds = (activeReplayParallel
+      ? (activeReplayLane ? [activeReplayLane.targetNodeId || activeReplayParallel.parallelId]
+        : [activeReplayParallel.parallelId])
+      : [activeRuntimeStep.targetNodeId, runtimeDisplayEdge?.target])
+      .filter((nodeId, index, allIds) =>
       Boolean(nodeId && visibleNodeIds.has(nodeId) && allIds.indexOf(nodeId) === index),
     );
 
     if (followNodeIds.length === 0) return undefined;
+    // Overview is intentionally stable: entering a new parallel or selecting
+    // Overview may fit once, but other lanes cannot move this camera.
+    if (activeReplayParallel && !explicitReplayFocusRef.current) {
+      if (!activeReplayLane && !activeParallelChanged) {
+        runtimeFocusHandledRef.current = runtimeFocusRequest;
+        return undefined;
+      }
+      if (activeReplayLane && !activeParallelChanged &&
+          lastFocusedLaneTargetRef.current === activeReplayLane.targetNodeId) {
+        // Activity in another lane never causes another fit on the followed lane.
+        runtimeFocusHandledRef.current = runtimeFocusRequest;
+        return undefined;
+      }
+    }
 
     const frame = window.requestAnimationFrame(() => {
       if (getActiveDocumentIdentity && request.identity !== getActiveDocumentIdentity()) return;
       runtimeFocusHandledRef.current = runtimeFocusRequest;
+      focusTabTargetRef.current = null;
+      explicitReplayFocusRef.current = false;
+      previousParallelKeyRef.current = activeReplayParallel?.key || null;
+      lastFocusedLaneTargetRef.current = activeReplayLane?.targetNodeId || null;
       setRuntimeTraceNeedsFit(false);
       fitView({
         nodes: followNodeIds.map((id) => ({ id })),
@@ -430,6 +537,10 @@ export function useRuntimeReplay({
     return () => window.cancelAnimationFrame(frame);
   }, [
     runtimeFocusRequest,
+    runtimeAutofocus,
+    runtimeFollowLane,
+    activeReplayParallel,
+    activeReplayLane,
     activeRuntimeStep,
     runtimeDisplayEdge,
     activeTabId,
@@ -442,12 +553,17 @@ export function useRuntimeReplay({
   ]);
 
   const playbackVisibleNodes = useMemo(() => {
-    if (!runtimeLog) return visibleNodes;
+    if (!runtimeLog || runtimeGraphStale) return visibleNodes;
 
     const sourceIds = new Set([activeRuntimeStep?.sourceNodeId, runtimeDisplayEdge?.source].filter(Boolean));
-    const targetIds = new Set([activeRuntimeStep?.targetNodeId, runtimeDisplayEdge?.target].filter(Boolean));
-
-    return visibleNodes.map((node) => {
+    const targetIds = new Set([
+      activeRuntimeStep?.targetNodeId,
+      runtimeDisplayEdge?.target,
+      ...(activeReplayParallel?.lanes || []).filter((lane) => lane.confirmed).map((lane) => lane.targetNodeId),
+    ].filter(Boolean));
+    const previous = decoratedNodeCacheRef.current;
+    const next = new Map();
+    const decorated = visibleNodes.map((node) => {
       const isSource = sourceIds.has(node.id);
       const isTarget = targetIds.has(node.id);
       const isInTrace = runtimeTraceNodeIds.has(node.id);
@@ -480,7 +596,13 @@ export function useRuntimeReplay({
         className = appendRuntimeClass(className, "runtime-log-slot-value-node");
       }
 
-      return {
+      const previousEntry = previous.get(node.id);
+      if (previousEntry?.source === node && previousEntry.className === className &&
+          previousEntry.slot === runtimeSlotValue && previousEntry.parameters === runtimeParameterValues) {
+        next.set(node.id, previousEntry);
+        return previousEntry.output;
+      }
+      const output = {
         ...node,
         className,
         data: {
@@ -494,24 +616,36 @@ export function useRuntimeReplay({
           runtimeParameterValues,
         },
       };
+      next.set(node.id, { source: node, className, slot: runtimeSlotValue, parameters: runtimeParameterValues, output });
+      return output;
     });
+    decoratedNodeCacheRef.current = next;
+    return decorated;
   }, [
     runtimeLog,
+    runtimeGraphStale,
     runtimeStarted,
     activeRuntimeStep,
     runtimeDisplayEdge,
     runtimeTraceNodeIds,
+    activeReplayParallel,
     activeRuntimeSlotValues,
     activeRuntimeParameterValues,
     visibleNodes,
   ]);
 
   const playbackVisibleEdges = useMemo(() => {
-    if (!runtimeLog) return visibleEdges;
+    if (!runtimeLog || runtimeGraphStale) return visibleEdges;
 
-    return visibleEdges.map((edge) => {
-      const isActiveTransition =
-        runtimeStarted && Boolean(activeRuntimeStep?.edgeId) && edge.id === activeRuntimeStep.edgeId;
+    const activeLaneEdges = new Set((activeReplayParallel?.lanes || []).map((lane) => lane.lastEdgeId).filter(Boolean));
+    const uncertainLaneEdges = new Set((activeReplayParallel?.lanes || [])
+      .filter((lane) => lane.uncertain).map((lane) => lane.lastEdgeId).filter(Boolean));
+    const previous = decoratedEdgeCacheRef.current;
+    const next = new Map();
+    const decorated = visibleEdges.map((edge) => {
+      const isActiveTransition = runtimeStarted && (activeLaneEdges.size
+        ? activeLaneEdges.has(edge.id)
+        : Boolean(activeRuntimeStep?.edgeId) && edge.id === activeRuntimeStep.edgeId);
       const isActiveSlot = runtimeStarted && activeRuntimeSlotEdgeIds.has(edge.id);
       const isInTrace = runtimeTraceEdgeIds.has(edge.id);
       const shouldDim = runtimeStarted ? !isActiveTransition && !isActiveSlot : !isInTrace;
@@ -519,6 +653,7 @@ export function useRuntimeReplay({
       let className = edge.className || "";
       if (isActiveTransition) {
         className = appendRuntimeClass(className, "runtime-log-active-edge");
+        if (uncertainLaneEdges.has(edge.id)) className = appendRuntimeClass(className, "runtime-replay-uncertain-edge");
       } else if (isActiveSlot) {
         className = appendRuntimeClass(className, "runtime-log-active-slot-edge");
       } else if (!runtimeStarted && isInTrace) {
@@ -527,10 +662,17 @@ export function useRuntimeReplay({
         className = appendRuntimeClass(className, "runtime-log-dimmed-edge");
       }
 
+      const previousEntry = previous.get(edge.id);
+      if (previousEntry?.source === edge && previousEntry.className === className &&
+          previousEntry.active === isActiveTransition && previousEntry.slot === isActiveSlot) {
+        next.set(edge.id, previousEntry);
+        return previousEntry.output;
+      }
+      let output;
       if (isActiveTransition) {
-        return {
+        output = {
           ...edge,
-          animated: true,
+          animated: false,
           className,
           style: {
             ...(edge.style || {}),
@@ -539,10 +681,8 @@ export function useRuntimeReplay({
           },
           markerEnd: edge.markerEnd ? { ...edge.markerEnd, color: "#facc15" } : edge.markerEnd,
         };
-      }
-
-      if (isActiveSlot) {
-        return {
+      } else if (isActiveSlot) {
+        output = {
           ...edge,
           animated: false,
           className,
@@ -551,11 +691,15 @@ export function useRuntimeReplay({
             strokeWidth: 4,
           },
         };
+      } else {
+        output = { ...edge, className };
       }
-
-      return { ...edge, className };
+      next.set(edge.id, { source: edge, className, active: isActiveTransition, slot: isActiveSlot, output });
+      return output;
     });
-  }, [runtimeLog, runtimeStarted, activeRuntimeStep, activeRuntimeSlotEdgeIds, runtimeTraceEdgeIds, visibleEdges]);
+    decoratedEdgeCacheRef.current = next;
+    return decorated;
+  }, [runtimeLog, runtimeGraphStale, runtimeStarted, activeRuntimeStep, activeReplayParallel, activeRuntimeSlotEdgeIds, runtimeTraceEdgeIds, visibleEdges]);
 
   const runtimePlayback = useMemo(() => {
     const stepCount = resolvedRuntimeSteps.length;
@@ -570,6 +714,13 @@ export function useRuntimeReplay({
       unresolvedCount,
       started: runtimeStarted,
       isPlaying: runtimePlaying,
+      finished: runtimeFinished,
+      error: runtimeError,
+      graphStale: runtimeGraphStale,
+      autofocus: runtimeAutofocus,
+      followedLane: runtimeFollowLane,
+      parallel: activeReplayParallel,
+      stepScopes: offlineParallelTimeline.stepScopes,
       delay: runtimePlaybackDelay,
       slotSampleCount: runtimeLog?.slotSamples?.length || 0,
       unresolvedSlotSampleCount: runtimeSlotTimeline.unresolvedCount || 0,
@@ -584,53 +735,62 @@ export function useRuntimeReplay({
     activeRuntimeStep,
     runtimeStarted,
     runtimePlaying,
+    runtimeFinished,
+    runtimeError,
+    runtimeGraphStale,
+    runtimeAutofocus,
+    runtimeFollowLane,
+    activeReplayParallel,
+    offlineParallelTimeline,
     runtimePlaybackDelay,
     runtimeSlotTimeline.unresolvedCount,
     runtimeParameterTimeline.unresolvedCount,
   ]);
 
   const restartRuntimePlayback = useCallback(() => {
-    if (resolvedRuntimeSteps.length === 0) return;
+    if (resolvedRuntimeSteps.length === 0 || runtimeGraphStale) return;
     setRuntimeStepIndex(0);
     setRuntimeStarted(true);
-    setRuntimePlaying(true);
-    setRuntimeFocusRequest((value) => value + 1);
-  }, [resolvedRuntimeSteps.length]);
+    setRuntimePlaying(false);
+    setRuntimeFinished(false);
+    setRuntimeAutofocus(false);
+    const first = offlineParallelTimeline.frames[0];
+    if (!first || first.key !== runtimeFollowLane?.parallelKey) setRuntimeFollowLane(null);
+  }, [resolvedRuntimeSteps.length, offlineParallelTimeline, runtimeFollowLane, runtimeGraphStale]);
 
   const toggleRuntimePlayback = useCallback(() => {
     const stepCount = resolvedRuntimeSteps.length;
-    if (stepCount === 0) return;
+    if (stepCount === 0 || runtimeGraphStale) return;
 
     if (runtimePlaying) {
       setRuntimePlaying(false);
       return;
     }
+    // A finished replay retains its final state. Restart is explicit.
+    if (runtimeFinished) return;
 
     if (!runtimeStarted) {
       setRuntimeStepIndex(0);
       setRuntimeStarted(true);
-    } else if (runtimeStepIndex >= stepCount - 1) {
-      setRuntimeStepIndex(0);
     }
 
-    // Resuming playback intentionally re-focuses the current transition.
-    // While paused there are no viewport updates, so the user can freely
-    // pan/zoom around the graph until playback or navigation resumes.
-    setRuntimeFocusRequest((value) => value + 1);
+    // Play never implicitly enables autofocus after historical seeking.
+    if (runtimeAutofocus) setRuntimeFocusRequest((value) => value + 1);
     setRuntimePlaying(true);
-  }, [resolvedRuntimeSteps.length, runtimeStarted, runtimePlaying, runtimeStepIndex]);
+  }, [resolvedRuntimeSteps.length, runtimeStarted, runtimePlaying, runtimeFinished, runtimeGraphStale, runtimeAutofocus]);
 
   const seekRuntimePlayback = useCallback(
     (nextIndex) => {
       const stepCount = resolvedRuntimeSteps.length;
-      if (stepCount === 0) return;
+      if (stepCount === 0 || runtimeGraphStale) return;
       const clampedIndex = Math.max(0, Math.min(Number(nextIndex) || 0, stepCount - 1));
       setRuntimePlaying(false);
+      setRuntimeFinished(false);
       setRuntimeStarted(true);
       setRuntimeStepIndex(clampedIndex);
-      setRuntimeFocusRequest((value) => value + 1);
+      setRuntimeAutofocus(false); // seeking never moves the camera
     },
-    [resolvedRuntimeSteps.length],
+    [resolvedRuntimeSteps.length, runtimeGraphStale],
   );
 
   const stepRuntimePlayback = useCallback(
@@ -659,5 +819,8 @@ export function useRuntimeReplay({
     seekRuntimePlayback,
     stepRuntimePlayback,
     setRuntimePlaybackDelay,
+    suspendReplayAutofocus,
+    resumeReplayAutofocus,
+    selectReplayLane,
   };
 }

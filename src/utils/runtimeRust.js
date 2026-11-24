@@ -89,7 +89,7 @@ const serializeSlotEdge = (edge) => {
   };
 };
 
-const buildRuntimeReplayRequest = (runtimeLog, contexts = []) => ({
+export const buildRuntimeReplayRequest = (runtimeLog, contexts = []) => ({
   runtimeLog: {
     steps: runtimeLog?.steps || [],
     firstEntry: runtimeLog?.firstEntry || null,
@@ -111,6 +111,10 @@ const buildRuntimeReplayRequest = (runtimeLog, contexts = []) => ({
     })),
   })),
 });
+
+/** Exact canonical semantic Replay input for frontend cache matching. */
+export const replayContextSignature = (contexts = []) =>
+  JSON.stringify(buildRuntimeReplayRequest({}, contexts).contexts);
 
 const objectOfArraysToSetMap = (value = {}) =>
   new Map(Object.entries(value || {}).map(([key, values]) => [key, new Set(Array.isArray(values) ? values : [])]));

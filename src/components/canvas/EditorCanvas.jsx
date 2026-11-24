@@ -199,6 +199,8 @@ export default function EditorCanvas({
   onRuntimeSeek,
   onRuntimeClear,
   onRuntimeDelayChange,
+  onRuntimeResumeAutofocus,
+  onRuntimeSelectLane,
 }) {
   // React Flow's visibility culling performs geometry checks and can mount /
   // unmount elements on every viewport frame. Counting edges here made fairly
@@ -772,6 +774,8 @@ export default function EditorCanvas({
         onRuntimeSeek={onRuntimeSeek}
         onRuntimeClear={onRuntimeClear}
         onRuntimeDelayChange={onRuntimeDelayChange}
+        onRuntimeResumeAutofocus={onRuntimeResumeAutofocus}
+        onRuntimeSelectLane={onRuntimeSelectLane}
       />
 
       {isDraggingNode && (

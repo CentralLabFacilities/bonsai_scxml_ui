@@ -321,3 +321,124 @@ export function isRootTerminalState(workflow, state) {
   });
   return matches.length === 1 && !matches[0].parentId;
 }
+
+/**
+ * Offline Replay has a transition log rather than the live engine's authoritative
+ * active-state set. Project only *recorded, Rust-resolved* targets into lane
+ * previews: an unseen lane is Awaiting update, never an invented active skill.
+ * Maintain one snapshot per resolved transition, with structural sharing for
+ * unchanged parallel views. The same user-facing lane names and identities are
+ * taken from the original editor graph as the live parallel presentation.
+ */
+export function buildOfflineParallelFrames(steps = [], contexts = []) {
+  const byTab = new Map((contexts || []).map((context) => [
+    context.tabId,
+    {
+      context,
+      byId: new Map((context.nodes || []).map((node) => [node.id, node])),
+    },
+  ]));
+  const ownerOf = (tabId, id) => {
+    const document = byTab.get(tabId);
+    if (!document || !id) return null;
+    const { byId } = document;
+    let node = byId.get(id);
+    let lane = null;
+    let guard = 0;
+    while (node && guard++ < byId.size) {
+      if (node.type === "parallelLane") lane = node;
+      if (node.type === "parallel" && lane) {
+        return { parallel: node, lane, document, key: `${tabId}:${node.id}`, tabId };
+      }
+      node = byId.get(node.parentId);
+    }
+    return null;
+  };
+
+  let active = null;
+  const frames = [];
+  const stepScopes = [];
+  for (const step of steps || []) {
+    const source = ownerOf(step?.tabId, step?.sourceNodeId);
+    const target = ownerOf(step?.tabId, step?.targetNodeId);
+    const scope = source || target;
+    stepScopes.push(scope ? {
+      parallelKey: scope.key, laneId: scope.lane.id,
+      laneName: scope.lane.data?.label || scope.lane.id,
+    } : null);
+
+    // A transition from a lane to outside its Parallel exits the entire
+    // Parallel. Another lane must not remain falsely active afterward.
+    if (step?.resolved && source && (!target || source.key !== target.key)) active = null;
+
+    if (target && step?.resolved) {
+      if (!active || active.key !== target.key) {
+        const lanes = (target.document.context.nodes || [])
+          .filter((node) => node.type === "parallelLane" && node.parentId === target.parallel.id)
+          .map((lane) => ({
+            id: lane.id,
+            name: lane.data?.label || lane.id,
+            skill: "Awaiting update",
+            targetNodeId: null,
+            lastEdgeId: null,
+            hierarchy: [],
+            confirmed: false,
+            uncertain: false,
+          }));
+        active = {
+          key: target.key,
+          tabId: target.tabId,
+          parallelId: target.parallel.id,
+          name: target.parallel.data?.label || target.parallel.id,
+          lanes,
+        };
+      }
+      active = {
+        ...active,
+        lanes: active.lanes.map((lane) => {
+          if (lane.id !== target.lane.id) {
+            // A transition from an active lane may replace only that lane's
+            // last confirmed edge. Other lanes retain their own evidence.
+            if (source?.key === target.key && source.lane.id === lane.id && step.edgeId) {
+              return { ...lane, lastEdgeId: step.edgeId };
+            }
+            return lane;
+          }
+          const targetNode = target.document.byId.get(step.targetNodeId);
+          const hierarchy = [];
+          let parentNode = target.document.byId.get(targetNode?.parentId);
+          let depth = 0;
+          while (parentNode && depth++ < target.document.byId.size) {
+            if (["compound", "submachine"].includes(parentNode.type)) hierarchy.push({
+              id: parentNode.id,
+              name: parentNode.data?.label || parentNode.id,
+              type: parentNode.type,
+            });
+            if (parentNode.id === target.parallel.id) break;
+            parentNode = target.document.byId.get(parentNode.parentId);
+          }
+          return {
+            ...lane,
+            hierarchy: hierarchy.reverse(),
+            targetNodeId: step.targetNodeId,
+            skill: targetNode?.data?.fullSkillName || targetNode?.data?.label || step.target || lane.skill,
+            uncertain: false,
+            // A recorded transition target is not proof that an inner skill
+            // entered if the target is a Compound or sourced sub-SM.
+            confirmed: Boolean(targetNode && !["compound", "parallel", "submachine"].includes(targetNode.type)),
+            lastEdgeId: source?.key === target.key && source.lane.id === target.lane.id && step.edgeId
+              ? step.edgeId : lane.lastEdgeId,
+          };
+        }),
+      };
+    } else if (active && !step?.resolved && scope?.key === active.key) {
+      active = {
+        ...active,
+        lanes: active.lanes.map((lane) => lane.id === scope.lane.id ?
+          { ...lane, confirmed: false, uncertain: true } : lane),
+      };
+    }
+    frames.push(active);
+  }
+  return { frames, stepScopes };
+}

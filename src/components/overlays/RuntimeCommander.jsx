@@ -90,6 +90,8 @@ export default function RuntimeCommander({
   const [autoExpandParallels, setAutoExpandParallels] = useState(false);
   const [automaticEnabled, setAutomaticEnabled] = useState(true);
   const manualModeRef = useRef(false);
+  const pendingSkillEventRef = useRef("");
+  const eventManuallyEditedRef = useRef(false);
   const [error, setError] = useState("");
   const [statusError, setStatusError] = useState("");
   // Verified by the HTTP status endpoint, not the runtime-event WebSocket.
@@ -411,8 +413,10 @@ export default function RuntimeCommander({
       const emittedEvent = emittedRuntimeEventName(message);
       if (emittedEvent && manualModeRef.current && acceptedRunRef.current) {
         // This is the skill's *published* event, not a user-issued fire_event.
+        pendingSkillEventRef.current = emittedEvent;
         setPendingSkillEvent(emittedEvent);
-        setEventName(emittedEvent); // default Send selection, including nested skills
+        // Do not overwrite an event name the user is currently typing.
+        if (!eventManuallyEditedRef.current) setEventName(emittedEvent);
       }
       // Status notifications are not a user-requested Load. A nested SCXML
       // may initialize while its parent remains active, and even an unexpected
@@ -599,9 +603,8 @@ export default function RuntimeCommander({
   const manualEvents = manualMode && pendingSkillEvent && !configuredManualEvents.some((entry) => entry.value === pendingSkillEvent)
     ? [{ value: pendingSkillEvent, label: pendingSkillEvent }, ...configuredManualEvents]
     : configuredManualEvents;
-  const selectedEventName = manualEvents.some((entry) => entry.value === eventName)
-    ? eventName
-    : pendingSkillEvent && manualMode ? pendingSkillEvent : manualEvents[0]?.value || "";
+  // Suggestions are not a whitelist. Users may type any SCXML event name.
+  const selectedEventName = eventName.trim() || (pendingSkillEvent && manualMode ? pendingSkillEvent : manualEvents[0]?.value || "");
   // Keep the last sent event visible at the top of the selector, even when
   // the skill has already transitioned and that event is no longer available.
   const lastSentEventIsAvailable = manualEvents.some((entry) => entry.value === lastSentEvent);
@@ -675,8 +678,10 @@ export default function RuntimeCommander({
         displayOptionsRef.current.parallelFocus = null;
         setAutomaticEnabled(true);
         manualModeRef.current = false;
+        eventManuallyEditedRef.current = false;
         setEventName("");
         setLastSentEvent("");
+        pendingSkillEventRef.current = "";
         setPendingSkillEvent("");
         setSnapshot(null);
         setStatusError("");
@@ -756,6 +761,7 @@ export default function RuntimeCommander({
           stopReadyPendingRef.current = false;
           setTimelineExpanded(false);
           setLastSentEvent("");
+          pendingSkillEventRef.current = "";
           setPendingSkillEvent("");
           terminalStopRequestedRef.current = false;
           setTerminalStopPending(false);
@@ -766,6 +772,25 @@ export default function RuntimeCommander({
           if (ownerRef.current !== owner || operation.controller.signal.aborted) return;
         }
         sent = true;
+        // Switching Manual Events off releases only the last *observed skill*
+        // completion, not arbitrary typed text. Dispatch while automatic
+        // forwarding is still disabled, before enabling it. Keep the manual
+        // switch on if the dispatch fails, so the user can retry safely.
+        if (action === "stop_events" && enabled) {
+          const pending = pendingSkillEventRef.current.trim();
+          if (pending) {
+            await requestWebCommander("fire_event", {
+              method: "POST", body: pending, signal: operation.controller.signal,
+            });
+            if (ownerRef.current !== owner || operation.controller.signal.aborted) return;
+            eventRef.current = { name: pending, sentAt: Date.now() };
+            setLastSentEvent(pending);
+            if (pendingSkillEventRef.current === pending) {
+              pendingSkillEventRef.current = "";
+              setPendingSkillEvent("");
+            }
+          }
+        }
         const controlSentAt = performance.now();
         await requestWebCommander(action, { method: "POST", body, signal: operation.controller.signal });
         if (action === "stop" && performance.now() - controlSentAt > 1500) {
@@ -775,7 +800,10 @@ export default function RuntimeCommander({
         if (action === "stop_events") {
           manualModeRef.current = !enabled;
           setAutomaticEnabled(enabled);
-          if (enabled) setPendingSkillEvent("");
+          if (enabled) {
+            pendingSkillEventRef.current = "";
+            setPendingSkillEvent("");
+          }
         }
         // The engine may not publish a live status event while paused.
         // A successful control acknowledgment must still expose the
@@ -801,9 +829,13 @@ export default function RuntimeCommander({
         if (action === "fire_event") {
           eventRef.current = { name: body, sentAt: Date.now() };
           setLastSentEvent(body);
-          if (body === pendingSkillEvent) setPendingSkillEvent("");
+          if (body === pendingSkillEventRef.current) {
+            pendingSkillEventRef.current = "";
+            setPendingSkillEvent("");
+          }
         }
         if (action === "stop") {
+          pendingSkillEventRef.current = "";
           setPendingSkillEvent("");
           followingRef.current = false;
           observedRunningRef.current = false;
@@ -1363,10 +1395,23 @@ export default function RuntimeCommander({
             }}
           >
             <label htmlFor={`${id}-manual-event`}>Send event</label>
-            <div className="runtime-commander-event-picker" ref={eventPickerRef}>
+            <div className="runtime-commander-event-entry">
+              <TextInput
+                id={`${id}-manual-event`}
+                value={eventName}
+                onChange={(event) => {
+                  eventManuallyEditedRef.current = true;
+                  setEventName(event.target.value);
+                }}
+                aria-label="Type a transition event name"
+                placeholder="Type event name or select below"
+                spellCheck={false}
+                disabled={!canControl}
+              />
+              <div className="runtime-commander-event-picker" ref={eventPickerRef}>
               <button
                 type="button"
-                id={`${id}-manual-event`}
+                id={`${id}-manual-event-choices`}
                 className={`runtime-commander-event-select${highlightedEvent && selectedEventName === highlightedEvent ? " runtime-commander-event-selected-sent" : ""}`}
                 aria-label="Events of the currently active skill"
                 aria-haspopup="listbox"
@@ -1381,6 +1426,7 @@ export default function RuntimeCommander({
                   const index = orderedManualEvents.findIndex((entry) => entry.value === selectedEventName);
                   const direction = event.key === "ArrowDown" ? 1 : -1;
                   const next = (index + direction + orderedManualEvents.length) % orderedManualEvents.length;
+                  eventManuallyEditedRef.current = true;
                   setEventName(orderedManualEvents[next].value);
                   setEventMenuOpen(true);
                 }}
@@ -1405,7 +1451,11 @@ export default function RuntimeCommander({
                       role="option"
                       aria-selected={entry.value === selectedEventName}
                       className={`runtime-commander-event-option${highlightedEvent === entry.value ? " runtime-commander-event-was-sent" : ""}`}
-                      onClick={() => { setEventName(entry.value); setEventMenuOpen(false); }}
+                      onClick={() => {
+                        eventManuallyEditedRef.current = true;
+                        setEventName(entry.value);
+                        setEventMenuOpen(false);
+                      }}
                     >
                       <span>{entry.label}</span>
                       {highlightedEvent === entry.value && (
@@ -1415,6 +1465,7 @@ export default function RuntimeCommander({
                   ))}
                 </div>
               )}
+              </div>
             </div>
             <button
               type="submit"
