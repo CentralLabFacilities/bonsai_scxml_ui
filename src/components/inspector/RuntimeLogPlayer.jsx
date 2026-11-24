@@ -5,6 +5,8 @@ export default function RuntimeLogPlayer({
   runtimePlayback,
   isDraggingNode = false,
   isRunPanelOpen = false,
+  runDisabled = false,
+  replayDisabled = false,
   onOpenRuntimeCommander,
   onLoadRuntimeLog,
   onRuntimePlayPause,
@@ -16,12 +18,15 @@ export default function RuntimeLogPlayer({
   onRuntimeDelayChange,
 }) {
   const runtimeLogInputRef = useRef(null);
+  const loadRuntimeLogRef = useRef(onLoadRuntimeLog);
+  loadRuntimeLogRef.current = onLoadRuntimeLog;
   const runButton = onOpenRuntimeCommander && (
     <button
       type="button"
       className="runtime-run-button"
       onClick={onOpenRuntimeCommander}
-      title="Run the open state machine with Bonsai WebCommander"
+      disabled={runDisabled}
+      title={runDisabled ? "Close the offline Replay before opening Run" : "Run the open state machine with Bonsai WebCommander"}
       aria-haspopup="dialog"
     >
       <FiPlay aria-hidden="true" />
@@ -39,11 +44,11 @@ export default function RuntimeLogPlayer({
         onChange={async (event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
-          if (!file) return;
+          if (!file || replayDisabled) return;
 
           try {
             const text = await file.text();
-            onLoadRuntimeLog?.(text, file.name);
+            loadRuntimeLogRef.current?.(text, file.name);
           } catch (error) {
             console.error("Could not read runtime log:", error);
           }
@@ -57,7 +62,8 @@ export default function RuntimeLogPlayer({
             type="button"
             className="runtime-log-load-button"
             onClick={() => runtimeLogInputRef.current?.click()}
-            title="Load a SkillStateMachine runtime log"
+            disabled={replayDisabled}
+            title={replayDisabled ? "Stop the live state machine before opening Replay" : "Load a SkillStateMachine runtime log"}
           >
             <FiFolder />
             <span>Load log</span>
@@ -76,7 +82,8 @@ export default function RuntimeLogPlayer({
               type="button"
               className="runtime-log-file-button"
               onClick={() => runtimeLogInputRef.current?.click()}
-              title="Load another runtime log"
+              disabled={replayDisabled}
+              title={replayDisabled ? "Stop the live state machine before opening Replay" : "Load another runtime log"}
             >
               <FiFolder />
             </button>

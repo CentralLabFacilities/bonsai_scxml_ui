@@ -185,6 +185,8 @@ export default function EditorCanvas({
   handleNodeDragStop,
   runtimePlayback,
   runtimeCommanderOpen = false,
+  runDisabled = false,
+  replayDisabled = false,
   runtimeExpansionActive = false,
   liveExecutionActive = false,
   onOpenRuntimeCommander,
@@ -754,6 +756,8 @@ export default function EditorCanvas({
       <RuntimeLogPlayer
         runtimePlayback={runtimePlayback}
         isRunPanelOpen={runtimeCommanderOpen}
+        runDisabled={runDisabled}
+        replayDisabled={replayDisabled}
         onOpenRuntimeCommander={onOpenRuntimeCommander}
         isDraggingNode={isDraggingNode}
         onLoadRuntimeLog={onLoadRuntimeLog}

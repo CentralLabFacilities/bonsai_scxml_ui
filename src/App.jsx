@@ -56,6 +56,7 @@ import { useProblemNavigation } from "./hooks/interaction/useProblemNavigation";
 import { useEditorSelectionController } from "./hooks/interaction/useEditorSelectionController";
 import { useEditorContextMenu } from "./hooks/interaction/useEditorContextMenu";
 import { useRuntimeReplay } from "./hooks/editor/useRuntimeReplay";
+import { runtimeModeAvailability } from "./utils/runtimeControlAvailability.js";
 import { useRuntimeMemorySlots } from "./hooks/editor/useRuntimeMemorySlots.js";
 import {
   configuredSkillSlots,
@@ -95,6 +96,15 @@ const EMPTY_RUNTIME_CONTAINERS = [];
 function AppContent() {
   const { notify } = useFeedback();
   const [isRuntimeCommanderOpen, setIsRuntimeCommanderOpen] = useState(false);
+  const [liveRuntimeControl, setLiveRuntimeControl] = useState({
+    status: null, statusStale: true, busy: false, following: false,
+  });
+  const updateLiveRuntimeControl = useCallback((next) => {
+    setLiveRuntimeControl((current) =>
+      current.status === next.status && current.statusStale === next.statusStale &&
+      current.busy === next.busy && current.following === next.following ? current : next,
+    );
+  }, []);
   // Changes only when the runtime Load action is invoked. Incoming log lines
   // stay inside RunLogPanel and never update App's graph state.
   const [runLogSession, setRunLogSession] = useState(0);
@@ -1322,6 +1332,22 @@ function AppContent() {
     canvasReadyIdentity,
     isCanvasPlacementReady,
   });
+
+  const modeAvailability = runtimeModeAvailability({
+    liveStatus: liveRuntimeControl.status,
+    liveFollowing: liveRuntimeControl.following,
+    liveBusy: liveRuntimeControl.busy,
+    replayLoaded: runtimePlayback.loaded,
+    replayPreparing: Boolean(runtimePreparation),
+  });
+  // A file chooser reads asynchronously: consult the latest mode when the
+  // bytes are ready, rather than a callback captured when the picker opened.
+  const modeAvailabilityRef = useRef(modeAvailability);
+  modeAvailabilityRef.current = modeAvailability;
+  const loadReplayWhenIdle = useCallback((text, fileName) => {
+    if (!modeAvailabilityRef.current.canEnterReplay) return;
+    return handleLoadRuntimeLog(text, fileName);
+  }, [handleLoadRuntimeLog]);
 
   const handleExecutionUpdate = useCallback(
     (update) => {
@@ -2804,9 +2830,13 @@ function AppContent() {
               handleNodeDragStop={handleNodeDragStop}
               runtimePlayback={runtimePlayback}
               runtimeCommanderOpen={isRuntimeCommanderOpen}
+              runDisabled={!modeAvailability.canEnterRun}
+              replayDisabled={!modeAvailability.canEnterReplay}
               runtimeExpansionActive={Boolean(runtimeExpandedContainers[activeTabId]?.length)}
-              onOpenRuntimeCommander={() => setIsRuntimeCommanderOpen(true)}
-              onLoadRuntimeLog={handleLoadRuntimeLog}
+              onOpenRuntimeCommander={() => {
+                if (modeAvailability.canEnterRun) setIsRuntimeCommanderOpen(true);
+              }}
+              onLoadRuntimeLog={loadReplayWhenIdle}
               onRuntimePlayPause={toggleRuntimePlayback}
               onRuntimeRestart={restartRuntimePlayback}
               onRuntimePrevious={() => stepRuntimePlayback(-1)}
@@ -2948,6 +2978,8 @@ function AppContent() {
             setRuntimeAssignmentsOpen(false);
           },
           onRuntimeStarted: showRuntimeAssignments,
+          onRuntimeControlState: updateLiveRuntimeControl,
+          replayActive: modeAvailability.replayActive,
           onBeforeRuntimeStart: () => runtimeMemoryRef.current.prepareStart(),
           workflowTab: activeWorkflowTab,
           workflowFingerprint: activeWorkflowFingerprint,

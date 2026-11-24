@@ -60,6 +60,8 @@ export default function RuntimeCommander({
   runtimeParallelViews = [],
   onRuntimeStarted,
   onBeforeRuntimeStart,
+  onRuntimeControlState,
+  replayActive = false,
   behaviorDirectories = [],
 }) {
   const [configuration, setConfiguration] = useState(loadRuntimeConfiguration);
@@ -132,6 +134,17 @@ export default function RuntimeCommander({
   const id = useId();
   // A hidden Run window must not cancel a pending load/start/stop operation.
   const shouldObserve = isOpen || isFollowing || Boolean(busyAction);
+
+  // Mode ownership is published even when this floating panel is hidden.
+  // A running engine must continue blocking offline Replay while observed.
+  useEffect(() => {
+    onRuntimeControlState?.({
+      status: snapshot?.status ?? null,
+      statusStale: Boolean(snapshot?.statusStale),
+      busy: Boolean(busyAction),
+      following: isFollowing,
+    });
+  }, [onRuntimeControlState, snapshot?.status, snapshot?.statusStale, busyAction, isFollowing]);
 
   const updateConfiguration = (path) => {
     setConfiguration(path);
@@ -558,6 +571,15 @@ export default function RuntimeCommander({
 
   const execute = async (action, enabled) => {
     if (operationRef.current || browseRef.current || !ownerRef.current) return;
+    if (replayActive && (action === "load" || action === "start")) {
+      setError("Close the offline Replay before loading or starting a live state machine.");
+      return;
+    }
+    if (action === "start" && (loadSucceeded !== true || snapshot?.statusStale ||
+        !["INITIALIZED", "INITIALIZED_BUT_WARNINGS"].includes(snapshot?.status))) {
+      setError("Load the current workflow successfully and verify engine status before starting.");
+      return;
+    }
     const owner = ownerRef.current;
     const operation = { controller: new AbortController() };
     operationRef.current = operation;
@@ -642,23 +664,27 @@ export default function RuntimeCommander({
           });
           if (ownerRef.current !== owner) return;
         }
-        const loaded = {
-          ...workflow,
-          generation: workflow.documentGeneration,
-          configuration: pathToConfig,
-          includeMapping,
-        };
-        loadedWorkflowRef.current = loaded;
-        setLoadedWorkflow(loaded);
-        onExecutionUpdate?.({
-          workflow: loaded,
-          tabsSnapshot,
-          snapshot: null,
-          following: false,
-          followCamera: followCameraRef.current,
-          ...displayOptionsRef.current,
-          action: "load",
-        });
+        // A failed configuration must not remain a startable workflow identity,
+        // even if WebCommander still reports INITIALIZED from an earlier load.
+        if (result.success) {
+          const loaded = {
+            ...workflow,
+            generation: workflow.documentGeneration,
+            configuration: pathToConfig,
+            includeMapping,
+          };
+          loadedWorkflowRef.current = loaded;
+          setLoadedWorkflow(loaded);
+          onExecutionUpdate?.({
+            workflow: loaded,
+            tabsSnapshot,
+            snapshot: null,
+            following: false,
+            followCamera: followCameraRef.current,
+            ...displayOptionsRef.current,
+            action: "load",
+          });
+        }
         // Loading Results are sourced exclusively from the HTTP load response.
         setLoadMessages(result.messages);
         setLoadSucceeded(result.success);
@@ -827,6 +853,8 @@ export default function RuntimeCommander({
     browsing: isBrowsing,
     eventConnection,
     refreshing: isRefreshing,
+    loadSucceeded,
+    replayActive,
   });
   const canLoad = availability.canLoad;
   const canStart = availability.canStart;
