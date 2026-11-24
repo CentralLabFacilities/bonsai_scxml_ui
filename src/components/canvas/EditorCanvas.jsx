@@ -184,6 +184,7 @@ export default function EditorCanvas({
   handleNodeDrag,
   handleNodeDragStop,
   runtimePlayback,
+  onUserViewportMove,
   runtimeCommanderOpen = false,
   runDisabled = false,
   replayDisabled = false,
@@ -601,13 +602,16 @@ export default function EditorCanvas({
   const handleViewportMoveStart = useCallback(
     (event) => {
       clearFastHover();
+      // Programmatic fitView/tab placement has no trusted pointer/wheel
+      // event. Only user gestures should suspend runtime autofocus.
+      if (event?.isTrusted) onUserViewportMove?.();
       const flowElement = event?.target?.closest?.(".react-flow") || document.querySelector(".react-flow");
       if (!flowElement) return;
 
       movingFlowElementRef.current = flowElement;
       flowElement.classList.add("editor-viewport-moving");
     },
-    [clearFastHover],
+    [clearFastHover, onUserViewportMove],
   );
 
   const handleViewportMoveEnd = useCallback(

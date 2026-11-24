@@ -12801,3 +12801,84 @@ dialog.container-delete-dialog-overlay::backdrop {
 .container-delete-option:hover:not(:disabled) { border-color: #94a3b8; }
 .container-delete-option:focus-visible { outline: 2px solid #38bdf8; outline-offset: 3px; }
 .container-delete-option:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Live parallel execution: lane following is independent of active-skill paint.
+   Keep the list visible even when the Run options drawer is closed. */
+.runtime-parallel-lanes {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+}
+.runtime-parallel-lanes-header,
+.runtime-parallel-lane-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.runtime-parallel-lanes-header {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.runtime-lane-historical,
+.runtime-lane-paused {
+  font-size: 11px;
+  color: #92400e;
+}
+.runtime-parallel-lane-row .runtime-lane-follow { flex: 1; }
+.runtime-lane-follow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  padding: 7px 9px;
+  color: #0f172a;
+  font-size: 12px;
+  cursor: pointer;
+}
+.runtime-lane-follow span:first-child { min-width: 0; }
+.runtime-lane-follow small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #475569;
+}
+.runtime-lane-follow span:last-child { flex: none; color: #64748b; font-size: 11px; }
+.runtime-lane-follow.selected { border-color: #2563eb; background: #eff6ff; }
+.runtime-lane-expand {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #334155;
+  cursor: pointer;
+}
+.runtime-lane-hierarchy {
+  margin: 4px 0 6px 12px;
+  border-left: 2px solid #cbd5e1;
+  padding-left: 10px;
+  font-size: 11px;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+.react-flow__node.runtime-followed-lane {
+  outline: 2px solid #2563eb;
+  outline-offset: 4px;
+}
+
+/* A known loss record makes older transitions last-confirmed, not latest-known. */
+.react-flow__edge.runtime-live-uncertain-edge .react-flow__edge-path {
+  stroke-dasharray: 8 5;
+  opacity: 0.65;
+}

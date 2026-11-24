@@ -9,6 +9,8 @@ import {
   getExitedParallelKeys,
   parallelOf,
   parallelCameraPlan,
+  describeParallelLane,
+  lastConfirmedParallelLaneTransitions,
   retainParallelCameraPlan,
 } from "../../utils/runtimeParallelContexts.js";
 
@@ -331,6 +333,7 @@ function projectLive(previous, model, stateIds, validTabs, activeTabId, visibleN
  */
 export function useLiveExecution({
   liveExecution,
+  runtimeTimeline,
   onOpenSubMachine,
   onExpandContainer,
   tabs = EMPTY,
@@ -426,18 +429,44 @@ export function useLiveExecution({
     const snapshot = liveExecution?.snapshot || {};
     return getActiveParallelViews(model, orderedStates, {
       exitingStates: snapshot.exitingStates,
-      completedStates: snapshot.finishedStates || snapshot.completedStates,
       exitedParallelKeys,
     });
   }, [
     model,
     statesKey,
     liveExecution?.snapshot?.exitingStates,
-    liveExecution?.snapshot?.finishedStates,
-    liveExecution?.snapshot?.completedStates,
     liveExecution?.snapshot?.transitions,
     exitedParallelKeys,
   ]);
+  const presentedParallelViews = useMemo(() => parallelViews.map((view) => ({
+    ...view,
+    lanes: view.lanes.map((lane) => ({
+      ...lane,
+      ...describeParallelLane(lane, model),
+      uncertain: Boolean(liveExecution?.snapshot?.partiallyUnknown),
+    })),
+  })), [parallelViews, model, liveExecution?.snapshot?.partiallyUnknown]);
+  const perLaneTransitions = useMemo(() => lastConfirmedParallelLaneTransitions(
+    model, parallelViews, runtimeTimeline?.frames, liveExecution?.snapshot,
+  ), [model, parallelViews, runtimeTimeline?.frames, liveExecution?.snapshot]);
+  const displayedTransitions = useMemo(() => {
+    if (!perLaneTransitions.length) return transitions;
+    const items = [...perLaneTransitions];
+    for (const item of transitions) {
+      if (!items.some((entry) => entry.source === item.source && entry.target === item.target && entry.event === item.event)) {
+        items.push(item);
+      }
+    }
+    return items;
+  }, [perLaneTransitions, transitions]);
+  const exitTargetCameraIds = useMemo(() => {
+    if (!exitedParallelKeys.length || !model) return EMPTY;
+    return [...new Set(transitions.flatMap((item) => {
+      const matches = model.states.get(runnerId(item.target)) || model.containerStates?.get(runnerId(item.target)) || EMPTY;
+      if (matches.length !== 1 || matches[0].context.document.tab.id !== activeTabId) return EMPTY;
+      return matches[0].group.visualIds;
+    }))];
+  }, [exitedParallelKeys, transitions, model, activeTabId]);
   const visibleById = useMemo(
     () => new Map(visibleNodes.filter((node) => !node.hidden).map((node) => [node.id, node])),
     [visibleNodes],
@@ -459,7 +488,7 @@ export function useLiveExecution({
     lastParallelPlanRef.current = { workflow, plan: parallelPlan };
   }, [workflow, parallelPlan]);
   const activeTransition = useMemo(() => {
-    if (!transitions.length || !model || !liveActive) return null;
+    if (!displayedTransitions.length || !model || !liveActive) return null;
     const find = (state) => {
       const matches = model.states.get(runnerId(state)) || model.containerStates.get(runnerId(state)) || EMPTY;
       if (matches.length === 1) return matches[0];
@@ -473,9 +502,10 @@ export function useLiveExecution({
       return candidates.length === 1 ? { context, group: { visualIds: [candidates[0].id] } } : null;
     };
     const ids = new Set();
+    const currentIds = new Set();
     const sourceIds = new Set();
     const targetIds = new Set();
-    for (const item of transitions) {
+    for (const item of displayedTransitions) {
       const source = find(item.source);
       const target = find(item.target);
       if (!source || source.context.document.tab.id !== activeTabId) continue;
@@ -486,26 +516,31 @@ export function useLiveExecution({
       from.forEach((id) => sourceIds.add(id));
       if (!target || target.context.document.tab.id !== activeTabId) continue;
       const to = new Set(target.group.visualIds);
-      findRuntimeTransitionEdgeIds(visibleEdges, from, to, item).forEach((id) => ids.add(id));
+      const isCurrentTransition = transitions.some((current) => current.source === item.source &&
+        current.target === item.target && current.event === item.event);
+      findRuntimeTransitionEdgeIds(visibleEdges, from, to, item).forEach((id) => {
+        ids.add(id);
+        if (isCurrentTransition) currentIds.add(id);
+      });
       to.forEach((id) => targetIds.add(id));
     }
     return sourceIds.size
-      ? { ids, cameraIds: [...new Set([...sourceIds, ...targetIds])], sourceIds, targetIds }
+      ? { ids, currentIds, cameraIds: [...new Set([...sourceIds, ...targetIds])], sourceIds, targetIds }
       : null;
-  }, [transitions, model, liveActive, activeTabId, visibleEdges]);
+  }, [displayedTransitions, transitions, model, liveActive, activeTabId, visibleEdges]);
   const runtimeEdges = useMemo(() => {
     if (!activeTransition?.ids.size) return visibleEdges;
     return visibleEdges.map((edge) =>
       activeTransition.ids.has(edge.id)
         ? {
             ...edge,
-            className: [...new Set(`${edge.className || ""} runtime-live-active-edge`.split(/\s+/))].join(" "),
-            animated: true,
+            className: [...new Set(`${edge.className || ""} runtime-live-active-edge${liveExecution?.snapshot?.partiallyUnknown && !activeTransition.currentIds.has(edge.id) ? " runtime-live-uncertain-edge" : ""}`.split(/\s+/))].join(" "),
+            animated: false,
             markerEnd: edge.markerEnd ? { ...edge.markerEnd, color: "#eab308" } : edge.markerEnd,
           }
         : edge,
     );
-  }, [visibleEdges, activeTransition]);
+  }, [visibleEdges, activeTransition, liveExecution?.snapshot?.partiallyUnknown]);
   const projection = useDerivedGraphSnapshot(
     [model, statesKey, validTabs, activeTabId, visibleNodes, liveActive],
     (previous) => projectLive(previous, model, JSON.parse(statesKey), validTabs, activeTabId, visibleNodes, liveActive),
@@ -537,19 +572,26 @@ export function useLiveExecution({
       const animate = liveActive && liveExecution?.watching !== false && status === "RUNNING" && active && !readyForManualDispatch;
       const transitionSource = activeTransition?.sourceIds.has(node.id);
       const transitionTarget = activeTransition?.targetIds.has(node.id);
-      if (!animate && !readyForManualDispatch && !transitionSource && !transitionTarget) return node;
+      const selectedLane = liveExecution?.parallelFocus?.laneId === node.id &&
+        presentedParallelViews.some((view) => view.key === liveExecution.parallelFocus.parallelKey &&
+          view.context.document.tab.id === activeTabId && !view.exiting);
+      if (!animate && !readyForManualDispatch && !transitionSource && !transitionTarget && !selectedLane) return node;
       if (animate) existing.push("runtime-live-running-node");
       if (readyForManualDispatch) existing.push("runtime-live-manual-ready-node");
       // Transition focus is a second overlay. Never remove the active
       // state highlight while decorating its incoming/outgoing edge.
       if (transitionSource) existing.push("runtime-live-transition-source");
       if (transitionTarget) existing.push("runtime-live-transition-target");
+      if (selectedLane) existing.push("runtime-followed-lane");
       return { ...node, className: existing.join(" ") };
     });
-  }, [projection.nodes, activeTransition, liveActive, status, liveExecution?.watching, manualReadyNodeIds]);
-  const wantsCamera = following && Boolean(liveExecution?.followCamera) && status === "RUNNING";
-  const action = liveExecution?.action;
+  }, [projection.nodes, activeTransition, liveActive, status, liveExecution?.watching, manualReadyNodeIds, liveExecution?.parallelFocus, presentedParallelViews, activeTabId]);
   const followRef = useRef({ model: null, focusKey: null, enabled: false, pending: null });
+  const explicitFocus = liveExecution?.focusRequest !== followRef.current.focusRequest;
+  const wantsCamera = following && Boolean(liveExecution?.followCamera) &&
+    ((status === "RUNNING" && liveExecution?.watching !== false) ||
+      (["RUNNING", "PAUSED"].includes(status) && explicitFocus));
+  const action = liveExecution?.action;
   const attemptedOpenRef = useRef({
     workflow: null,
     keys: new Set(),
@@ -668,9 +710,8 @@ export function useLiveExecution({
     // Do NOT jump to a different lane, and do not override manual tabs.
     for (const [key, suffix] of nav.parallelLocks) {
       const owner = parallelViews.find((view) => view.key === key);
-      const selectedLaneDone = owner?.lanes.find((lane) => lane.id === choice?.laneId)?.finished;
-      if (!automaticNavigation || nav.manualTab ||
-          (!selectedLaneDone && currentStates.some((state) => state.length > suffix.length && state.endsWith(suffix))))
+      if (!automaticNavigation || !wantsCamera || nav.manualTab ||
+          currentStates.some((state) => state.length > suffix.length && state.endsWith(suffix)))
         continue;
       if (owner && !owner.exiting && activeTabId !== owner.context.document.tab.id && switchTab) {
         nav.expectedTab = owner.context.document.tab.id;
@@ -679,11 +720,10 @@ export function useLiveExecution({
       }
     }
 
-    // Pick the first entered sourced state machine in a Parallel, based on
-    // the WebSocket state-entry order. Once selected, other lanes cannot
-    // steal navigation even when the first lane finishes earlier.
+    // Traverse only the explicitly followed lane. Sibling invocations must
+    // never steal the editor tab or camera during parallel execution.
     // Opening nested documents is a navigation option, not a camera-follow option.
-    if (automaticNavigation && liveExecution?.autoOpenSubMachines && onOpenSubMachine && !nav.manualTab) {
+    if (automaticNavigation && wantsCamera && liveExecution?.autoOpenSubMachines && onOpenSubMachine && !nav.manualTab) {
       const history = liveExecution?.snapshot?.stateEntryHistory || [];
       for (const view of parallelViews) {
         if (nav.parallelLocks.has(view.key) || view.exiting) continue;
@@ -800,7 +840,9 @@ export function useLiveExecution({
     // that is not a state transition and must never recenter the viewport.
     // Parallel camera identity remains stable while sibling lanes execute.
     // Following a particular lane changes only when THAT lane changes.
-    const focusKey = parallelPlan?.key || `states:${statesKey}`;
+    const focusKey = exitedParallelKeys.length
+      ? `parallel-exit:${exitedParallelKeys.join("|")}:${statesKey}:${transitions.map((item) => item.target).join("|")}`
+      : parallelPlan?.key || `states:${statesKey}`;
     const changed = follow.workflow !== workflow || follow.focusKey !== focusKey;
     // Explicit historical snapshot focus must also work when the active state
     // did not change (or when the editor camera was moved manually).
@@ -864,18 +906,20 @@ export function useLiveExecution({
     // states remaining in the child. In that case projectLive() falls back
     // to the root, but the transition still belongs to the open sub-SM.
     // Focus its resolved source/target here instead of switching tabs.
-    if (!parallelPlan && !activeTransition?.cameraIds.length &&
+    if (!parallelPlan && !exitTargetCameraIds.length && !activeTransition?.cameraIds.length &&
         projection.targetTabId && projection.targetTabId !== activeTabId && switchTab) {
       schedule(() => {
         request.expectedTabId = projection.targetTabId;
         switchTab(projection.targetTabId);
       });
-    } else if ((parallelPlan?.cameraIds.length || (!parallelPlan && (activeTransition?.cameraIds.length || projection.cameraIds.length))) && fitView) {
+    } else if ((exitTargetCameraIds.length || parallelPlan?.cameraIds.length || (!parallelPlan && (activeTransition?.cameraIds.length || projection.cameraIds.length))) && fitView) {
       if (isCanvasPlacementReady && !isCanvasPlacementReady(identity)) return undefined;
       const fit = () => {
         follow.pending = null;
-        const ids = parallelPlan
-          ? parallelPlan.cameraIds
+        const ids = exitTargetCameraIds.length
+          ? exitTargetCameraIds
+          : parallelPlan
+            ? parallelPlan.cameraIds
           : activeTransition?.cameraIds.length
             ? activeTransition.cameraIds
             : projection.cameraIds;
@@ -910,6 +954,9 @@ export function useLiveExecution({
     getActiveDocumentIdentity,
     parallelPlan?.key,
     parallelPlan?.cameraIds,
+    exitTargetCameraIds,
+    exitedParallelKeys,
+    transitions,
     canvasReadyIdentity,
     isCanvasPlacementReady,
   ]);
@@ -919,7 +966,8 @@ export function useLiveExecution({
     liveVisibleEdges: runtimeEdges,
     liveActive,
     unresolvedStates: projection.unresolvedStates,
-    runtimeParallelViews: parallelViews,
+    runtimeParallelViews: presentedParallelViews,
+    runtimeExitedParallelKeys: exitedParallelKeys,
     runtimeActiveSubMachines: activeSubMachines,
     snapshotInvocationSuffixes,
     runtimeTabContexts,

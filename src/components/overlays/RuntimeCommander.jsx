@@ -58,6 +58,10 @@ export default function RuntimeCommander({
   onRuntimeFocusSnapshot,
   focusCameraRequest,
   runtimeParallelViews = [],
+  runtimeExitedParallelKeys = [],
+  onRequestRuntimeFocus,
+  focusSuspensionRequest = 0,
+  focusResumeRequest = 0,
   onRuntimeStarted,
   onBeforeRuntimeStart,
   onRuntimeControlState,
@@ -77,10 +81,11 @@ export default function RuntimeCommander({
   const [isFollowing, setIsFollowing] = useState(false);
   const [followCamera, setFollowCamera] = useState(true);
   const [parallelFocus, setParallelFocus] = useState(null);
+  const [expandedParallelLanes, setExpandedParallelLanes] = useState(() => new Set());
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [timelineExpanded, setTimelineExpanded] = useState(false);
   const [diagnosticsPopupOpen, setDiagnosticsPopupOpen] = useState(false);
-  const [autoOpenSubMachines, setAutoOpenSubMachines] = useState(false);
+  const [autoOpenSubMachines, setAutoOpenSubMachines] = useState(true);
   const [autoExpandCompounds, setAutoExpandCompounds] = useState(false);
   const [autoExpandParallels, setAutoExpandParallels] = useState(false);
   const [automaticEnabled, setAutomaticEnabled] = useState(true);
@@ -116,8 +121,23 @@ export default function RuntimeCommander({
     setFollowCamera(true);
     followCameraRef.current = true;
   }, [focusCameraRequest]);
+  // App sends these only for explicit user camera/tab actions; programmatic
+  // fitView and runtime-driven sub-SM navigation never generate them.
+  const seenFocusSignalsRef = useRef({ suspended: focusSuspensionRequest, resumed: focusResumeRequest });
+  useEffect(() => {
+    if (seenFocusSignalsRef.current.suspended === focusSuspensionRequest) return;
+    seenFocusSignalsRef.current.suspended = focusSuspensionRequest;
+    setFollowCamera(false);
+    followCameraRef.current = false;
+  }, [focusSuspensionRequest]);
+  useEffect(() => {
+    if (seenFocusSignalsRef.current.resumed === focusResumeRequest) return;
+    seenFocusSignalsRef.current.resumed = focusResumeRequest;
+    setFollowCamera(true);
+    followCameraRef.current = true;
+  }, [focusResumeRequest]);
   const displayOptionsRef = useRef({
-    autoOpenSubMachines: false,
+    autoOpenSubMachines: true,
     autoExpandCompounds: false,
     autoExpandParallels: false,
     parallelFocus: null,
@@ -233,6 +253,28 @@ export default function RuntimeCommander({
       ...displayOptionsRef.current,
     });
   };
+
+  const selectParallelFocus = (selection) => {
+    setParallelFocus(selection);
+    setFollowCamera(true);
+    followCameraRef.current = true;
+    if (runtimeTimeline?.watching === false) onRuntimeLive?.();
+    publishOptions({ parallelFocus: selection });
+    // Selecting the already-selected Overview/lane is an explicit refocus.
+    onRequestRuntimeFocus?.();
+  };
+  useEffect(() => {
+    if (!parallelFocus || runtimeTimeline?.watching === false ||
+      !runtimeExitedParallelKeys.includes(parallelFocus.parallelKey)) return;
+    setParallelFocus(null);
+    displayOptionsRef.current.parallelFocus = null;
+    onExecutionUpdate?.({
+      workflow: loadedWorkflowRef.current,
+      following: followingRef.current,
+      followCamera: followCameraRef.current,
+      ...displayOptionsRef.current,
+    });
+  }, [parallelFocus, runtimeExitedParallelKeys, runtimeTimeline?.watching, onExecutionUpdate]);
 
   useLayoutEffect(() => {
     if (!shouldObserve) return;
@@ -629,6 +671,7 @@ export default function RuntimeCommander({
         setDiagnosticsPopupOpen(false);
         setTimelineExpanded(false);
         setParallelFocus(null);
+        setExpandedParallelLanes(new Set());
         displayOptionsRef.current.parallelFocus = null;
         setAutomaticEnabled(true);
         manualModeRef.current = false;
@@ -999,30 +1042,6 @@ export default function RuntimeCommander({
                       Follow focus
                     </button>
                   </div>
-                  {runtimeParallelViews.filter((view) => !view.exiting && view.lanes?.length > 1).map((view) => (
-                    <label key={view.key} className="runtime-commander-parallel-focus">
-                      <span>Follow in {view.node.data?.label || "Parallel"}</span>
-                      <select
-                        value={parallelFocus?.parallelKey === view.key ? parallelFocus.laneId : ""}
-                        onChange={(event) => {
-                          const selection = event.target.value
-                            ? { parallelKey: view.key, laneId: event.target.value }
-                            : null;
-                          setParallelFocus(selection);
-                          setFollowCamera(true);
-                          followCameraRef.current = true;
-                          publishOptions({ parallelFocus: selection });
-                        }}
-                      >
-                        <option value="">Whole Parallel</option>
-                        {view.lanes.filter((lane) => lane.id).map((lane, index) => (
-                          <option key={lane.id} value={lane.id}>
-                            {lane.name || `Lane ${index + 1}`}{lane.status === "completed" ? " (completed)" : ""}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  ))}
                   <div
                     className="runtime-commander-toggle-stack"
                     role="group"
@@ -1123,6 +1142,67 @@ export default function RuntimeCommander({
               )}
             </div>
           )}
+          {runtimeParallelViews.filter((view) => !view.exiting && view.lanes?.length > 0).map((view) => (
+            <section key={view.key} className="runtime-parallel-lanes" aria-label={`Parallel ${view.node.data?.label || "execution"}`}>
+              <div className="runtime-parallel-lanes-header">
+                <strong>{view.node.data?.label || "Parallel"}</strong>
+                {runtimeTimeline?.watching === false && <span className="runtime-lane-historical">Historical</span>}
+                {!followCamera && <span className="runtime-lane-paused">Autofocus suspended</span>}
+              </div>
+              <button
+                type="button"
+                className={`runtime-lane-follow${parallelFocus?.parallelKey !== view.key ? " selected" : ""}`}
+                aria-pressed={parallelFocus?.parallelKey !== view.key}
+                onClick={() => selectParallelFocus(null)}
+              >
+                <span>Overview</span><span>All lanes</span>
+              </button>
+              {view.lanes.filter((lane) => lane.id).map((lane) => {
+                const key = `${view.key}:${lane.id}`;
+                const selected = parallelFocus?.parallelKey === view.key && parallelFocus?.laneId === lane.id;
+                const expanded = expandedParallelLanes.has(key);
+                return (
+                  <div key={key} className="runtime-parallel-lane">
+                    <div className="runtime-parallel-lane-row">
+                      <button
+                        type="button"
+                        className={`runtime-lane-follow${selected ? " selected" : ""}`}
+                        aria-pressed={selected}
+                        onClick={() => selectParallelFocus({ parallelKey: view.key, laneId: lane.id })}
+                      >
+                        <span><strong>{lane.name}</strong><small title={lane.skill}>{lane.skill}</small></span>
+                        <span>{lane.status === "active" && lane.confirmed && !lane.uncertain ? "Active" : "Awaiting update"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="runtime-lane-expand"
+                        aria-label={`${expanded ? "Collapse" : "Expand"} ${lane.name} hierarchy`}
+                        aria-expanded={expanded}
+                        onClick={() => setExpandedParallelLanes((current) => {
+                          const next = new Set(current);
+                          if (next.has(key)) next.delete(key);
+                          else next.add(key);
+                          return next;
+                        })}
+                      >
+                        {expanded ? <FiChevronDown /> : <FiChevronRight />}
+                      </button>
+                    </div>
+                    {expanded && (
+                      <div className="runtime-lane-hierarchy">
+                        {(lane.hierarchy || []).map((item, index) => (
+                          <div key={`${item.type}:${item.id}:${index}`}>
+                            {item.type === "submachine" ? "Sub-SM" : "Compound"}: {item.name}
+                          </div>
+                        ))}
+                        <div>Skill: {lane.skill}</div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
+          ))}
           {runtimeTimeline?.frames?.length > 0 && (
             <div className="runtime-event-timeline" aria-label="Runtime event timeline">
               <button

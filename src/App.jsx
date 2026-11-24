@@ -116,6 +116,8 @@ function AppContent() {
   const [runtimeManualSkillSelection, setRuntimeManualSkillSelection] = useState(false);
   // Explicitly refocus a selected historical snapshot without making ordinary timeline seeking move the camera.
   const [runtimeFocusRequest, setRuntimeFocusRequest] = useState(0);
+  const [runtimeFocusSuspensionRequest, setRuntimeFocusSuspensionRequest] = useState(0);
+  const [runtimeFocusResumeRequest, setRuntimeFocusResumeRequest] = useState(0);
   const [snapshotNavigation, setSnapshotNavigation] = useState(null);
   const snapshotOpenAttemptRef = useRef(null);
   const [liveExecution, setLiveExecution] = useState(null);
@@ -143,6 +145,17 @@ function AppContent() {
 
   const liveRunRef = useRef(null);
   const liveOptionsRef = useRef({ followCamera: true });
+  const suspendLiveAutofocus = useCallback(() => {
+    if (!liveExecution?.following || liveOptionsRef.current.followCamera === false) return;
+    liveOptionsRef.current = { ...liveOptionsRef.current, followCamera: false };
+    setLiveExecution((current) => current ? { ...current, followCamera: false } : current);
+    setRuntimeFocusSuspensionRequest((token) => token + 1);
+  }, [liveExecution?.following]);
+  const resumeLiveAutofocus = useCallback(() => {
+    liveOptionsRef.current = { ...liveOptionsRef.current, followCamera: true };
+    setLiveExecution((current) => current ? { ...current, followCamera: true } : current);
+    setRuntimeFocusResumeRequest((token) => token + 1);
+  }, []);
   const {
     timeline: runtimeEventTimeline,
     frame: selectedRuntimeFrame,
@@ -1388,6 +1401,14 @@ function AppContent() {
     [handleClearRuntimeLog, setActiveMode, confirmRuntimeResume],
   );
 
+  const switchTabManually = useCallback((tabId) => {
+    if (tabId !== activeTabId) suspendLiveAutofocus();
+    switchTab(tabId);
+  }, [activeTabId, switchTab, suspendLiveAutofocus]);
+  const requestRuntimeCameraFocus = useCallback(() => {
+    setRuntimeFocusRequest((token) => token + 1);
+  }, []);
+
   const handleRuntimeGap = useCallback(() => {
     markRuntimeGap();
   }, [markRuntimeGap]);
@@ -1440,6 +1461,7 @@ function AppContent() {
         completedStates: selectedRuntimeFrame.completedStates || [],
         finishedStates: selectedRuntimeFrame.finishedStates || [],
         stateEntryHistory: selectedRuntimeFrame.stateEntryHistory || [],
+        partiallyUnknown: Boolean(selectedRuntimeFrame.partiallyUnknown),
         checkedAt: Date.now(),
         stateIds: [],
       },
@@ -1786,12 +1808,14 @@ function AppContent() {
     liveActive,
     unresolvedStates,
     runtimeParallelViews,
+    runtimeExitedParallelKeys,
     runtimeActiveSubMachines,
     snapshotInvocationSuffixes,
     runtimeTabContexts,
     runtimeParameterNodeIds,
   } = useLiveExecution({
     liveExecution: runtimeLog ? null : liveExecution,
+    runtimeTimeline: runtimeEventTimeline,
     onOpenSubMachine: handleOpenSubMachine,
     onExpandContainer: expandRuntimeContainer,
     tabs,
@@ -2324,16 +2348,18 @@ function AppContent() {
   // Keep callback identities stable so unrelated editor renders do not force
   // the (potentially expensive) Run Assignments history to rerender.
   const handleRuntimeSeek = useCallback((index) => {
+    suspendLiveAutofocus();
     setSnapshotNavigation(null);
     snapshotOpenAttemptRef.current = null;
     setRuntimeManualSkillSelection(false);
     seekRuntimeEvent(index);
-  }, [seekRuntimeEvent]);
+  }, [seekRuntimeEvent, suspendLiveAutofocus]);
   const handleRuntimeGoLive = useCallback(() => {
     setSnapshotNavigation(null);
     snapshotOpenAttemptRef.current = null;
+    resumeLiveAutofocus();
     goLiveRuntimeEvent();
-  }, [goLiveRuntimeEvent]);
+  }, [goLiveRuntimeEvent, resumeLiveAutofocus]);
 
   const runtimeDeclaredVariables = useMemo(() => [
     ...(liveRunRef.current?.workflow?.inheritedGlobalDataModel || inheritedGlobalDataModel || []),
@@ -2714,7 +2740,7 @@ function AppContent() {
             tabs={tabs}
             activeTabId={activeTabId}
             draggedTabId={draggedTabId}
-            switchTab={switchTab}
+            switchTab={switchTabManually}
             handleTabDragStart={handleTabDragStart}
             handleTabDragOver={handleTabDragOver}
             handleTabDragEnd={handleTabDragEnd}
@@ -2829,6 +2855,7 @@ function AppContent() {
               handleNodeDrag={handleNodeDrag}
               handleNodeDragStop={handleNodeDragStop}
               runtimePlayback={runtimePlayback}
+              onUserViewportMove={suspendLiveAutofocus}
               runtimeCommanderOpen={isRuntimeCommanderOpen}
               runDisabled={!modeAvailability.canEnterRun}
               replayDisabled={!modeAvailability.canEnterReplay}
@@ -2994,15 +3021,16 @@ function AppContent() {
           onRuntimeBaseline: seedRuntimeBaseline,
           runtimeTimeline: runtimeEventTimeline,
           selectedRuntimeFrame,
-          onRuntimeSeek: (index) => {
-            setRuntimeManualSkillSelection(false);
-            seekRuntimeEvent(index);
-          },
-          onRuntimeLive: goLiveRuntimeEvent,
+          onRuntimeSeek: handleRuntimeSeek,
+          onRuntimeLive: handleRuntimeGoLive,
           onRuntimeFocusSnapshot: focusRuntimeSnapshot,
           focusCameraRequest: runtimeFocusRequest,
           unresolvedStates,
           runtimeParallelViews,
+          runtimeExitedParallelKeys,
+          onRequestRuntimeFocus: requestRuntimeCameraFocus,
+          focusSuspensionRequest: runtimeFocusSuspensionRequest,
+          focusResumeRequest: runtimeFocusResumeRequest,
           runtimeActiveSubMachines,
           onOpenRuntimeSubMachine: handleOpenSubMachine,
           behaviorDirectories,

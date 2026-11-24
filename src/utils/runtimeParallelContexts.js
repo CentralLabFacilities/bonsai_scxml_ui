@@ -24,6 +24,12 @@ export function ancestorContainers(context, nodeId) {
 }
 
 export const parallelKey = ({ node, context }) => `${context.document.tab.id}:${context.suffix}:${node.id}`;
+const canonicalRuntimeId = (value) => {
+  const id = String(value || "").trim();
+  const hash = id.indexOf("#");
+  const skill = hash < 0 ? id : id.slice(0, hash);
+  return skill.slice(skill.lastIndexOf(".") + 1) + (hash < 0 ? "" : id.slice(hash));
+};
 
 /** All enclosing Parallels, outermost last. A nested Parallel must not hide
  * its parent's active lane from the camera or the runtime overview. */
@@ -43,10 +49,85 @@ export function parallelOf(context, nodeId) {
   return enclosingParallels(context, nodeId)[0] || null;
 }
 
+/** Shared read-only lane labels for Run and offline Replay. Resolve names from
+ * the exact runtime invocation instead of guessing from a short skill name. */
+export function describeParallelLane(lane, model) {
+  const state = lane.states?.at(-1) || "";
+  const matches = state ? (model?.states.get(state) || []) : [];
+  if (matches.length !== 1) {
+    return {
+      skill: state || (lane.previouslyActive?.at(-1) || "No confirmed active skill"),
+      hierarchy: [],
+      confirmed: false,
+    };
+  }
+  const { context, group } = matches[0];
+  const skillNode = context.document.byId.get(group.id);
+  const skill = skillNode?.data?.fullSkillName || group.identity || state;
+  const hierarchy = [];
+  let currentContext = context;
+  let nodeId = group.id;
+  while (currentContext && nodeId) {
+    const byId = currentContext.document.byId;
+    const visited = new Set();
+    let node = byId.get(nodeId);
+    while (node?.parentId && !visited.has(node.parentId)) {
+      visited.add(node.parentId);
+      node = byId.get(node.parentId);
+      if (node?.type === "compound") hierarchy.push({
+        id: node.id, type: "compound", name: node.data?.label || node.id,
+      });
+    }
+    if (currentContext.wrapper) hierarchy.push({
+      id: currentContext.wrapper.id,
+      type: "submachine",
+      name: currentContext.wrapper.identity || currentContext.wrapper.id,
+    });
+    nodeId = currentContext.wrapper?.id;
+    currentContext = currentContext.parent;
+  }
+  return { skill, hierarchy: hierarchy.reverse(), confirmed: true };
+}
+
+/** Never use events after the selected frame. Only surface an older transition
+ * when the entry into the current invocation of the parallel is recorded.
+ * A prior invocation of the same parallel must not bleed into this run. */
+export function lastConfirmedParallelLaneTransitions(model, views, frames, frame) {
+  if (!model || !frame?.stateEntryHistory || !frames?.length) return [];
+  const cursorSequence = Number(frame.sequence);
+  if (!Number.isFinite(cursorSequence)) return [];
+  const laneOwners = new Map();
+  for (const view of views || []) {
+    if (view.exiting) continue;
+    const parallelId = canonicalRuntimeId(view.node.data?.scxmlStateId || view.node.data?.label || view.node.id) + view.context.suffix;
+    const entry = [...frame.stateEntryHistory].reverse().find((item) => canonicalRuntimeId(item.state) === parallelId);
+    if (!entry || !Number.isFinite(Number(entry.sequence))) continue;
+    for (const lane of view.lanes) if (lane.id) {
+      laneOwners.set(`${view.key}:${lane.id}`, Number(entry.sequence));
+    }
+  }
+  if (!laneOwners.size) return [];
+  const results = new Map();
+  for (let index = frames.length - 1; index >= 0 && results.size < laneOwners.size; index -= 1) {
+    const step = frames[index];
+    const sequence = Number(step.sequence);
+    if (!step.transition || !Number.isFinite(sequence) || sequence > cursorSequence) continue;
+    const sourceId = canonicalRuntimeId(step.transition.source);
+    const matches = model.states.get(sourceId) || model.containerStates?.get(sourceId) || [];
+    if (matches.length !== 1) continue;
+    const owner = parallelOf(matches[0].context, matches[0].group.id);
+    if (!owner?.lane) continue;
+    const key = `${owner.key}:${owner.lane.id}`;
+    const startSequence = laneOwners.get(key);
+    if (startSequence == null || sequence < startSequence || results.has(key)) continue;
+    results.set(key, step.transition);
+  }
+  return [...results.values()];
+}
+
 export function getActiveParallelViews(model, activeStates, options = {}) {
   if (!model) return [];
   const exitingStates = options.exitingStates || [];
-  const completedStates = new Set(options.completedStates || []);
   const exitedParallelKeys = new Set(options.exitedParallelKeys || []);
   const current = new Set(activeStates || []);
   const views = new Map();
@@ -68,41 +149,11 @@ export function getActiveParallelViews(model, activeStates, options = {}) {
         name: parallel.lane?.data?.label || "Lane",
         states: [],
         previouslyActive: [],
-        finished: false,
         status: "pending",
       };
-      const final =
-        completedStates.has(state) ||
-        String(group.identity || "")
-          .split("#")[0]
-          .split(".")
-          .at(-1)
-          .toLowerCase() === "end";
       if (current.has(state)) lane.states.push(state);
       else lane.previouslyActive.push(state);
-      if (final) lane.finished = true;
       view.lanes.set(laneId, lane);
-    }
-  }
-  // Preserve completed lanes while their sibling lanes are still running.
-  // A previously completed Parallel must not reappear simply because its
-  // final state's name remains in the accumulated completion history.
-  for (const state of completedStates) {
-    const matches = model.states.get(state) || model.containerStates?.get(state) || [];
-    if (matches.length !== 1) continue;
-    for (const parallel of enclosingParallels(matches[0].context, matches[0].group.id)) {
-      const view = views.get(parallel.key);
-      if (!view || !parallel.lane) continue;
-      const lane = view.lanes.get(parallel.lane.id) || {
-        id: parallel.lane.id,
-        name: parallel.lane.data?.label || "Lane",
-        states: [],
-        previouslyActive: [],
-        finished: false,
-        status: "pending",
-      };
-      lane.finished = true;
-      view.lanes.set(lane.id, lane);
     }
   }
   return [...views.values()].map((view) => {
@@ -114,20 +165,13 @@ export function getActiveParallelViews(model, activeStates, options = {}) {
           name: node.data?.label || "Lane",
           states: [],
           previouslyActive: [],
-          finished: false,
           status: "pending",
         });
       }
     }
     const lanes = [...view.lanes.values()].map((lane) => ({
       ...lane,
-      status: lane.finished
-        ? "completed"
-        : lane.states.length
-          ? "active"
-          : view.exiting && lane.previouslyActive.length
-            ? "exited"
-            : "pending",
+      status: lane.states.length ? "active" : view.exiting ? "exiting" : "pending",
     }));
     return { ...view, lanes };
   });
@@ -152,16 +196,6 @@ export function parallelCameraPlan(views, selection, tabId, resolveStateIds) {
   // project just its states into the current document; never follow siblings.
   const selectedView = (views || []).find((view) => !view.exiting && view.key === selection?.parallelKey);
   const selectedLane = selectedView?.lanes.find((item) => item.id === selection?.laneId);
-  // Once the chosen lane finishes, show its enclosing Parallel rather than
-  // automatically chasing an unrelated still-active sibling lane.
-  if (selectedLane?.finished && !selectedLane.states.length) {
-    return {
-      view: selectedView,
-      lane: null,
-      cameraIds: selectedView.context.document.tab.id === tabId ? [selectedView.node.id] : [],
-      key: `parallel:${selectedView.key}:selected-lane-completed:${tabId}`,
-    };
-  }
   if (selectedLane && selectedView.context.document.tab.id !== tabId) {
     const states = [...new Set(selectedLane.states || [])].sort();
     const ids = [...new Set(states.flatMap((state) => resolveStateIds(state) || []))];
