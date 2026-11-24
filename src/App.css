@@ -8934,8 +8934,10 @@ dialog.skill-paste-choice-overlay {
 }
 
 .react-flow__edge.runtime-log-active-edge .react-flow__edge-path {
-  stroke-dasharray: 6 5 !important;
-  animation: dashdraw 0.55s linear infinite !important;
+  /* Live and Replay use the same static confirmed-transition treatment.
+     Infinite SVG dash animation repaints the whole graph during playback. */
+  stroke-dasharray: none !important;
+  animation: none !important;
 }
 
 /* ========================================================================== 
@@ -12983,6 +12985,6 @@ dialog.container-delete-dialog-overlay::backdrop {
 }
 
 .react-flow__edge.runtime-replay-uncertain-edge .react-flow__edge-path {
-  stroke-dasharray: 8 5;
+  stroke-dasharray: 8 5 !important;
   opacity: 0.65;
 }

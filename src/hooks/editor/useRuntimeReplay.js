@@ -7,6 +7,7 @@ import { parseRuntimeLogForReplay, prepareRuntimeReplayCacheForReplay, replayCon
 const EMPTY_RUNTIME_SET = new Set();
 const EMPTY_RUNTIME_STEPS = [];
 const EMPTY_RUNTIME_VALUES = {};
+const EMPTY_REPLAY_CONTEXTS = [];
 
 const yieldRuntimePreparationFrame = () =>
   new Promise((resolve) => {
@@ -90,7 +91,9 @@ export function useRuntimeReplay({
   const runtimeFocusHandledRef = useRef(-1);
   const runtimeFocusOwnerRef = useRef(null);
   const runtimeTraceOwnerRef = useRef(null);
-  const runtimeReplayContextsRef = useRef([]);
+  // Loading is the only time we need an unconditionally fresh graph snapshot.
+  // Avoid rebuilding all tab contexts on ordinary editor drags when Replay is closed.
+  const contextInputsRef = useRef(null);
   const runtimeReplayCacheStoreRef = useRef(new Map());
   const runtimeLoadRequestRef = useRef(0);
   const preparedGraphSignatureRef = useRef(null);
@@ -102,21 +105,20 @@ export function useRuntimeReplay({
   const decoratedNodeCacheRef = useRef(new Map());
   const decoratedEdgeCacheRef = useRef(new Map());
 
+  contextInputsRef.current = { tabs, activeTabId, nodes, edges, slotNodes, slotEdges, globalDataModel };
+  const needsReplayContexts = Boolean(runtimeLog || runtimePreparation);
   const runtimeReplayContexts = useMemo(
-    () =>
-      buildRuntimeReplayContexts(tabs, activeTabId, {
-        nodes,
-        edges,
-        slotNodes,
-        slotEdges,
-        globalDataModel,
-      }),
-    [tabs, activeTabId, nodes, edges, slotNodes, slotEdges, globalDataModel],
+    () => needsReplayContexts
+      ? buildRuntimeReplayContexts(tabs, activeTabId, {
+          nodes,
+          edges,
+          slotNodes,
+          slotEdges,
+          globalDataModel,
+        })
+      : EMPTY_REPLAY_CONTEXTS,
+    [needsReplayContexts, tabs, activeTabId, nodes, edges, slotNodes, slotEdges, globalDataModel],
   );
-
-  useEffect(() => {
-    runtimeReplayContextsRef.current = runtimeReplayContexts;
-  }, [runtimeReplayContexts]);
 
   // Semantic graph edits invalidate Rust's prepared resolution; visual-only
   // drags do not. Debounce the signature check so large-graph dragging cannot
@@ -153,7 +155,16 @@ export function useRuntimeReplay({
         await yieldRuntimePreparationFrame();
         if (runtimeLoadRequestRef.current !== requestId) return;
 
-        const contexts = runtimeReplayContextsRef.current || [];
+        // Read the latest graph after the preparation screen has painted.
+        // This is a one-time snapshot, not an eager per-render projection.
+        const input = contextInputsRef.current;
+        const contexts = buildRuntimeReplayContexts(input.tabs, input.activeTabId, {
+          nodes: input.nodes,
+          edges: input.edges,
+          slotNodes: input.slotNodes,
+          slotEdges: input.slotEdges,
+          globalDataModel: input.globalDataModel,
+        });
         const { key: cacheKey, signature } = buildRuntimeReplayCacheIdentity(text, contexts);
         const candidate = runtimeReplayCacheStoreRef.current.get(cacheKey);
         const cached = candidate?.text === text && candidate?.signature === signature ? candidate : null;

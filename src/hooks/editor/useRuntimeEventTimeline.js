@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { appendRuntimeEvent, emptyRuntimeTimeline, invalidateRuntimeTimeline } from "../../utils/runtimeEventFrames.js";
+import { measureEditorTask } from "../../utils/editorPerf.js";
 
 const initial = { ...emptyRuntimeTimeline(), index: -1, watching: true, revision: 0 };
 
@@ -17,7 +18,11 @@ export function useRuntimeEventTimeline() {
   const ingest = useCallback(
     (message) => {
       const previous = currentRef.current;
-      const next = appendRuntimeEvent(previous, message);
+      const next = measureEditorTask(
+        "Runtime event reducer",
+        () => appendRuntimeEvent(previous, message),
+        { eventType: message?.type },
+      );
       if (next === previous) return;
       // Live mode always follows the tail; searching the entire (up to 5000
       // frame) history on each WebSocket message is unnecessary.

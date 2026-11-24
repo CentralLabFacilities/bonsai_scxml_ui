@@ -2,7 +2,8 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import { getExportFullSkillName, getSharedScxmlStateKey } from "../../utils/editorScxml.js";
 import { isEditorCloneNode } from "../../utils/editorClones.js";
 import { sameRuntimeDocumentIgnoringPositions } from "../../utils/runtimeDocumentCompatibility.js";
-import { findRuntimeTransitionEdgeIds } from "../../utils/runtimeTransitionMatching.js";
+import { buildRuntimeTransitionEdgeIndex, findRuntimeTransitionEdgeIds } from "../../utils/runtimeTransitionMatching.js";
+import { measureEditorTask } from "../../utils/editorPerf.js";
 import { useDerivedGraphSnapshot } from "../graph/useEditorGraphMaintenance.js";
 import {
   getActiveParallelViews,
@@ -487,6 +488,16 @@ export function useLiveExecution({
   useLayoutEffect(() => {
     lastParallelPlanRef.current = { workflow, plan: parallelPlan };
   }, [workflow, parallelPlan]);
+  const transitionEdgeIndex = useMemo(
+    () => liveActive && displayedTransitions.length > 0
+      ? measureEditorTask(
+          "Runtime transition edge index",
+          () => buildRuntimeTransitionEdgeIndex(visibleEdges),
+          { edgeCount: visibleEdges.length },
+        )
+      : null,
+    [liveActive, displayedTransitions.length, visibleEdges],
+  );
   const activeTransition = useMemo(() => {
     if (!displayedTransitions.length || !model || !liveActive) return null;
     const find = (state) => {
@@ -518,7 +529,7 @@ export function useLiveExecution({
       const to = new Set(target.group.visualIds);
       const isCurrentTransition = transitions.some((current) => current.source === item.source &&
         current.target === item.target && current.event === item.event);
-      findRuntimeTransitionEdgeIds(visibleEdges, from, to, item).forEach((id) => {
+      findRuntimeTransitionEdgeIds(visibleEdges, from, to, item, transitionEdgeIndex).forEach((id) => {
         ids.add(id);
         if (isCurrentTransition) currentIds.add(id);
       });
@@ -527,7 +538,7 @@ export function useLiveExecution({
     return sourceIds.size
       ? { ids, currentIds, cameraIds: [...new Set([...sourceIds, ...targetIds])], sourceIds, targetIds }
       : null;
-  }, [displayedTransitions, transitions, model, liveActive, activeTabId, visibleEdges]);
+  }, [displayedTransitions, transitions, model, liveActive, activeTabId, transitionEdgeIndex]);
   const runtimeEdges = useMemo(() => {
     if (!activeTransition?.ids.size) return visibleEdges;
     return visibleEdges.map((edge) =>
