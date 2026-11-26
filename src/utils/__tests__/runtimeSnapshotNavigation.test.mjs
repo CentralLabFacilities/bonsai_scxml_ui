@@ -1,0 +1,191 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { historicalSnapshotCameraNodeIds, historicalCameraNodesVisible, historicalCameraNodesMeasured, inspectedSubMachineSourceMatches, isRuntimeHistoryDebugEnabled, traceRuntimeHistory } from '../runtimeSnapshotNavigation.js';
+
+const skill = (tabId, nodeId) => ({ tabId, nodeId });
+const child = skill('sub-sm', 'wait-child');
+const resolve = (state) => ({
+  'Wait#Sub': child,
+  'End#Sub': skill('sub-sm', 'end-child'),
+  'Wait': skill('root', 'wait-root'),
+  'Done': skill('root', 'done-root'),
+})[state] || null;
+
+test('historical entry in sub-SM focuses the resolved child, not same-named root skill', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(child, {kind:'state', state:'Wait#Sub'}, null, resolve), ['wait-child']);
+});
+test('transition snapshot in child focuses both endpoints belonging to child document', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(child,
+    {kind:'transition', transition:{source:'Wait#Sub', target:'End#Sub'}}, null, resolve),
+  ['wait-child', 'end-child']);
+});
+test('transition leaving child does not focus the unrelated parent endpoint', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(child,
+    {kind:'transition', transition:{source:'Wait#Sub', target:'Done'}}, null, resolve),
+  ['wait-child']);
+});
+test('target-only child transition focuses its resolved target', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(skill('sub-sm','end-child'),
+    {kind:'transition', transition:{source:'Wait',target:'End#Sub'}}, null, resolve),
+  ['end-child']);
+});
+test('selected parallel lane wins over a different lane transition event', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(child,
+    {kind:'transition', transition:{source:'Wait',target:'Done'}},
+    {parallelKey:'parallel-1',laneId:'lane-A'}, resolve), ['wait-child']);
+});
+test('Overview focuses the selected parallel rather than a recorded transition', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(skill('root','parallel-1'),
+    {kind:'transition',transition:{source:'Wait#Sub',target:'Done'}},
+    {parallelKey:'parallel-1'}, resolve), ['parallel-1']);
+});
+test('new history entry does not inherit endpoints from an earlier transition', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds(child,
+    {kind:'state',state:'Wait#Sub', transition:{source:'Wait',target:'Done'}}, null, resolve), ['wait-child']);
+});
+test('ambiguous or unresolved owner never borrows another tab', () => {
+  assert.deepEqual(historicalSnapshotCameraNodeIds({tabId:'sub-sm',nodeId:null},
+    {kind:'transition',transition:{source:'Wait',target:'Done'}}, null, resolve), []);
+  assert.deepEqual(historicalSnapshotCameraNodeIds(null,{kind:'state'},null,resolve),[]);
+});
+test('camera waits until all requested nodes are visible and expanded', () => {
+  assert.equal(historicalCameraNodesVisible(['wait-child'],[{id:'wait-child',hidden:true}]),false);
+  assert.equal(historicalCameraNodesVisible(['wait-child'],[{id:'wait-child',hidden:false}]),true);
+  assert.equal(historicalCameraNodesVisible(['wait-child','end-child'],[{id:'wait-child'}]),false);
+  assert.equal(historicalCameraNodesVisible(['wait-child','end-child'],[{id:'wait-child'},{id:'end-child'}]),true);
+  assert.equal(historicalCameraNodesVisible([],[]),false);
+});
+
+test('inspected child with verified parent/source provenance can resolve without includeMapping', () => {
+  const root={id:'root',filePath:'/robot/root.scxml'};
+  const child={id:'child',parentTabId:'root',sourcePath:'${SM_PATH}/child.scxml',
+    filePath:'/resolved/child.scxml',
+    diskSource:{src:'${SM_PATH}/child.scxml',currentFilePath:'/robot/root.scxml'}};
+  assert.equal(inspectedSubMachineSourceMatches('${SM_PATH}/child.scxml',root,child),true);
+  assert.equal(inspectedSubMachineSourceMatches('${SM_PATH}/other.scxml',root,child),false);
+  assert.equal(inspectedSubMachineSourceMatches('${SM_PATH}/child.scxml',{...root,id:'different'},child),false);
+  assert.equal(inspectedSubMachineSourceMatches('${SM_PATH}/child.scxml',root,{...child,diskSource:null}),false);
+  assert.equal(inspectedSubMachineSourceMatches('${SM_PATH}/child.scxml',root,{...child,filePath:''}),false);
+  assert.equal(inspectedSubMachineSourceMatches('${SM_PATH}/child.scxml',root,{...child,diskSource:{...child.diskSource,currentFilePath:'/wrong/root.scxml'}}),false);
+});
+
+test('a ready saved viewport is insufficient until the child target is measured', () => {
+  const nodes = new Map([
+    ['wait-child',{measured:{width:0,height:40}}],
+    ['end-child',{measured:{width:110,height:45}}],
+  ]);
+  assert.equal(historicalCameraNodesMeasured(['wait-child'], nodes),false);
+  assert.equal(historicalCameraNodesMeasured(['wait-child','end-child'],nodes),false);
+  nodes.set('wait-child',{measured:{width:120,height:50}});
+  assert.equal(historicalCameraNodesMeasured(['wait-child','end-child'],nodes),true);
+  assert.equal(historicalCameraNodesMeasured(['missing'],nodes),false);
+  assert.equal(historicalCameraNodesMeasured([],nodes),false);
+});
+
+test('historical navigation diagnostics are opt-in, de-duplicated and bounded', () => {
+  const previousWindow = globalThis.window;
+  const previousInfo = console.info;
+  const values = new Map();
+  globalThis.window = {
+    localStorage: { getItem: (key) => values.get(key) || null },
+  };
+  console.info = () => {};
+  try {
+    assert.equal(isRuntimeHistoryDebugEnabled(), false);
+    traceRuntimeHistory('test.disabled', { token: 1 });
+    assert.equal(globalThis.window.__BONSAI_HISTORY_TRACE__, undefined);
+    values.set('bonsai:historyDebug', '1');
+    assert.equal(isRuntimeHistoryDebugEnabled(), true);
+    traceRuntimeHistory('test.seek', { token: 1, reason: 'awaiting measurement' });
+    traceRuntimeHistory('test.seek', { token: 1, reason: 'awaiting measurement' });
+    assert.equal(JSON.parse(globalThis.window.__BONSAI_HISTORY_TRACE__.json()).length, 1);
+    traceRuntimeHistory('test.seek', { token: 2, reason: 'awaiting measurement' });
+    assert.equal(JSON.parse(globalThis.window.__BONSAI_HISTORY_TRACE__.json()).length, 2);
+    for (let i = 0; i < 415; i += 1) traceRuntimeHistory('test.race', { token: i });
+    assert.equal(JSON.parse(globalThis.window.__BONSAI_HISTORY_TRACE__.json()).length, 400);
+    globalThis.window.__BONSAI_HISTORY_TRACE__.clear();
+    assert.deepEqual(JSON.parse(globalThis.window.__BONSAI_HISTORY_TRACE__.json()), []);
+  } finally {
+    console.info = previousInfo;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+// Build the real source-qualified resolver in an isolated harness: React hooks
+// are irrelevant to this pure context projection, and source archives do not
+// ship a frontend package.json/dependencies.
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { sameRuntimeDocumentIgnoringPositions } from '../runtimeDocumentCompatibility.js';
+
+const resolverSource = readFileSync(new URL('../../hooks/editor/useLiveExecution.js', import.meta.url), 'utf8');
+const resolverSegment = resolverSource.slice(
+  resolverSource.indexOf('const EMPTY = [];'),
+  resolverSource.indexOf('function projectEntry('),
+).replace(/\bexport function /g, 'function ');
+const modelHarness = {
+  isEditorCloneNode: () => false,
+  getSharedScxmlStateKey: (node) => node.id,
+  getExportFullSkillName: (node) => node.data?.fullSkillName,
+  sameRuntimeDocumentIgnoringPositions,
+  inspectedSubMachineSourceMatches,
+  isRuntimeHistoryDebugEnabled: () => false,
+  traceRuntimeHistory: () => {},
+  getActiveParallelViews: () => [],
+};
+runInNewContext(`${resolverSegment}\nthis.resolveLocation = resolveRuntimeSnapshotLocation`, modelHarness);
+
+const makeHistoryFixture = () => {
+  const parent = {id:'root', filePath:'/robot/Workflow_1.xml', nodes:[
+    {id:'sub-wrapper',type:'submachine',data:{fullSkillName:'src_test',src:'${ROBOCUP}/tests/src_test.xml'}},
+  ]};
+  const childTab = {id:'child', parentTabId:'root', sourcePath:'${ROBOCUP}/tests/src_test.xml',
+    diskSource:{src:'${ROBOCUP}/tests/src_test.xml',currentFilePath:'/robot/Workflow_1.xml'},
+    filePath:'/robot/tests/src_test.xml', nodes:[
+      {id:'skill-A',type:'custom',data:{fullSkillName:'slots.SlotIO#A'}},
+    ]};
+  const baseline = {nodes:[{id:'skill-A',nodeType:'custom',parentId:null,fullSkillName:'slots.SlotIO#A',
+    x:12,y:25,editorWidth:220,editorHeight:80,editorPositions:[{x:10,y:20,instanceId:'a'}]}],
+    slotDefinitions:[{xpath:'/test',inherited:false,typeName:'String',positions:[{x:40,y:50,instanceId:'slot'}]}],
+    edges:[{id:'edge1',source:'skill-A',target:'skill-A',condition:''}]};
+  childTab.savedFingerprint = JSON.stringify(baseline);
+  return {parent,childTab,baseline,frame:{kind:'state',state:'slots.SlotIO#A#src_test'}};
+};
+
+test('real runtime resolver opens a missing child, then resolves its skill after visual-only changes', () => {
+  const {parent,childTab,baseline,frame} = makeHistoryFixture();
+  const absent = modelHarness.resolveLocation(parent,[parent],frame);
+  assert.equal(absent?.openWrapper?.src, '${ROBOCUP}/tests/src_test.xml');
+  const visual = structuredClone(baseline);
+  visual.nodes[0].x = 102;
+  visual.nodes[0].editorHeight = 150;
+  visual.nodes[0].editorPositions[0].x = -10;
+  visual.slotDefinitions[0].positions[0].x = 100;
+  childTab.fingerprint = JSON.stringify(visual);
+  assert.equal(sameRuntimeDocumentIgnoringPositions(childTab.savedFingerprint,childTab.fingerprint),true);
+  const result = modelHarness.resolveLocation(parent,[parent,childTab],frame);
+  assert.equal(result?.tabId, 'child');
+  assert.equal(result?.nodeId, 'skill-A');
+});
+
+test('context validation still rejects changed transition or inherited XPath semantics', () => {
+  const {parent,childTab,baseline,frame} = makeHistoryFixture();
+  const semantic = structuredClone(baseline);
+  semantic.edges[0].condition = 'isReady';
+  childTab.fingerprint = JSON.stringify(semantic);
+  assert.equal(sameRuntimeDocumentIgnoringPositions(childTab.savedFingerprint,childTab.fingerprint),false);
+  assert.equal(modelHarness.resolveLocation(parent,[parent,childTab],frame)?.openWrapper?.src,
+    '${ROBOCUP}/tests/src_test.xml');
+  semantic.edges[0].condition = '';
+  semantic.slotDefinitions[0].xpath = '/another';
+  childTab.fingerprint = JSON.stringify(semantic);
+  assert.equal(sameRuntimeDocumentIgnoringPositions(childTab.savedFingerprint,childTab.fingerprint),false);
+});
+
+test('a matching child file from a different invocation parent cannot be used for history', () => {
+  const {parent,childTab,frame} = makeHistoryFixture();
+  childTab.parentTabId = 'other-root';
+  assert.equal(modelHarness.resolveLocation(parent,[parent,childTab],frame)?.openWrapper?.src,
+    '${ROBOCUP}/tests/src_test.xml');
+});

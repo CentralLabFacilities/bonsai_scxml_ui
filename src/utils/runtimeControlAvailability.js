@@ -1,3 +1,7 @@
+/** An initialized engine can accept Start even when it reports validation warnings. */
+export const isRuntimeInitializedForStart = (status) =>
+  ["INITIALIZED", "INITIALIZED_BUT_WARNINGS"].includes(status);
+
 /** Explain the real control prerequisites rather than leaving two grey buttons. */
 export function runtimeControlAvailability({
   status = null,
@@ -9,34 +13,33 @@ export function runtimeControlAvailability({
   eventConnection = "disconnected",
   refreshing = false,
   loadSucceeded = null,
+  failedLoadInitialized = false,
   replayActive = false,
+  httpConnected = null,
+  stopCooldownActive = false,
 } = {}) {
   const running = ["RUNNING", "PAUSED"].includes(status);
   const loading = status === "LOADING";
   const available = status !== null && !statusStale;
-  const readyToStart = ["INITIALIZED", "INITIALIZED_BUT_WARNINGS"].includes(status);
+  const readyToStart = isRuntimeInitializedForStart(status);
   const connected = eventConnection === "connected";
 
-  let loadReason = "";
+  // Load is a retry/reconfigure action, not subject to the Start gate.
+  // A user must be able to try again after errors, warnings or while an
+  // earlier Load is finishing. The caller serializes in-flight requests.
+  const loadReason = (httpConnected === null ? !available : httpConnected !== true)
+    ? "WebCommander HTTP connection is unavailable. Reconnect before loading."
+    : "";
   let startReason = "";
   if (busy) {
-    loadReason = startReason = "Waiting for the engine to finish the current request.";
+    startReason = "Waiting for the engine to finish the current request.";
   } else if (browsing) {
-    loadReason = startReason = "Selecting a configuration file.";
+    startReason = "Selecting a configuration file.";
   } else {
-    if (!String(configuration).trim()) loadReason = "Choose a configuration file in Run options.";
-    else if (running)
-      loadReason = statusStale
-        ? "Last known engine status was running; reconnect to verify before loading."
-        : "Stop the running state machine before loading another.";
-    else if (loading) loadReason = "The engine is currently loading a state machine.";
-    else if (!available)
-      loadReason = refreshing
-        ? "Checking engine status…"
-        : "Engine status is unavailable. Check port 8080 and reconnect.";
-
-    if (replayActive) startReason = "Close the offline Replay before starting a live state machine.";
-    else if (loadSucceeded !== true) startReason = "The current workflow must load successfully before starting.";
+    if (stopCooldownActive) startReason = "Wait one second after confirmed Stop before starting again.";
+    else if (replayActive) startReason = "Close the offline Replay before starting a live state machine.";
+    else if (loadSucceeded !== true && !(loadSucceeded === false && failedLoadInitialized))
+      startReason = "Load the workflow and confirm the engine is initialized before starting.";
     else if (!connected) startReason = "Runtime event connection is offline. Reconnect before starting.";
     else if (!available)
       startReason = refreshing ? "Checking engine status…" : "Engine status is unavailable. Reconnect to refresh it.";
@@ -48,7 +51,6 @@ export function runtimeControlAvailability({
           ? "Wait for loading to complete."
           : "The engine must be initialized before starting.";
   }
-  if (replayActive && !loadReason) loadReason = "Close the offline Replay before loading a live state machine.";
   return { canLoad: !loadReason, canStart: !startReason, loadReason, startReason };
 }
 
@@ -64,20 +66,38 @@ export function runtimeBadgeStatus({
   httpConnected = null,
   engineStatus = null,
   loadSucceeded = null,
+  diagnosticCounts = { errors: 0, warnings: 0 },
   loading = false,
 } = {}) {
   if (httpConnected !== true) return { label: "No connection", tone: "warning" };
-  if (loading || engineStatus === "LOADING") return { label: "Loading", tone: "neutral" };
+  if (loading || engineStatus === "LOADING") return { label: "Loading", tone: "loading" };
   if (engineStatus === "RUNNING") return { label: "Running", tone: "running" };
   if (engineStatus === "PAUSED") return { label: "Paused", tone: "paused" };
   if (!String(configuration).trim()) return { label: "No config selected", tone: "neutral" };
-  if (loadSucceeded === false) return { label: "Loaded with errors", tone: "warning" };
-  if (loadSucceeded === true || engineStatus === "INITIALIZED") {
-    return { label: "Loaded", tone: "neutral" };
+  // A negative load acknowledgement does not prove which workflow is in
+  // memory. Do not present an unclassified informational message as an error.
+  // Start remains guarded because INITIALIZED might refer to an older load.
+  if (loadSucceeded === false) {
+    if (diagnosticCounts.errors > 0) return { label: "Load reported errors", tone: "warning" };
+    if (diagnosticCounts.warnings > 0) return { label: "Load reported warnings", tone: "warning" };
+    // WebCommander can return success:false for a response containing only
+    // informational messages. Badge severity follows explicit diagnostics,
+    // while Start still verifies initialization and workflow identity.
+    return { label: "Loaded", tone: "loaded" };
   }
-  if (engineStatus === "INITIALIZED_BUT_WARNINGS") {
-    return { label: "Loaded with errors", tone: "warning" };
+  if (loadSucceeded === true) {
+    if (diagnosticCounts.errors > 0) return { label: "Loaded with errors", tone: "warning" };
+    if (diagnosticCounts.warnings > 0) return { label: "Loaded with warnings", tone: "warning" };
+    // Ordinary informational messages must never produce an error badge.
+    return { label: "Loaded", tone: "loaded" };
   }
+  if (engineStatus === "INITIALIZED_BUT_WARNINGS")
+    return diagnosticCounts.errors > 0
+      ? { label: "Loaded with errors", tone: "warning" }
+      : diagnosticCounts.warnings > 0
+        ? { label: "Loaded with warnings", tone: "warning" }
+        : { label: "Loaded", tone: "loaded" };
+  if (engineStatus === "INITIALIZED") return { label: "Loaded", tone: "loaded" };
   return { label: "Nothing loaded", tone: "neutral" };
 }
 

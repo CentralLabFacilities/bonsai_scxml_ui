@@ -313,8 +313,10 @@ export function useRuntimeReplay({
   // cache rather than re-resolving the full trace on every render.
   const resolvedRuntimeSteps = runtimeReplayCache?.resolvedSteps || EMPTY_RUNTIME_STEPS;
   const offlineParallelTimeline = useMemo(
-    () => buildOfflineParallelFrames(resolvedRuntimeSteps, runtimeReplayCache?.contexts || []),
-    [resolvedRuntimeSteps, runtimeReplayCache],
+    () => buildOfflineParallelFrames(
+      resolvedRuntimeSteps, runtimeReplayCache?.contexts || [], runtimeLog?.firstEntry, runtimeLog?.stateEvents,
+    ),
+    [resolvedRuntimeSteps, runtimeReplayCache, runtimeLog?.firstEntry, runtimeLog?.stateEvents],
   );
   const activeReplayParallel = runtimeStarted
     ? offlineParallelTimeline.frames[Math.min(runtimeStepIndex, offlineParallelTimeline.frames.length - 1)] || null

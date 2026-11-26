@@ -61,6 +61,10 @@ fn build_editor_metadata(
         y: node.y,
         positions,
         edge_targets,
+        // Lane wrappers are editor-only; their parent Parallel records its
+        // own expanded size. Only actual SCXML container states persist size.
+        width: node.editor_width.filter(|size| size.is_finite() && *size > 0.0),
+        height: node.editor_height.filter(|size| size.is_finite() && *size > 0.0),
         ..EditorMetadataDto::default()
     }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FiFolder, FiPause, FiPlay, FiRotateCcw, FiSkipBack, FiSkipForward, FiX } from "react-icons/fi";
+import { FiChevronDown, FiChevronRight, FiFolder, FiPause, FiPlay, FiRotateCcw, FiSkipBack, FiSkipForward, FiX } from "react-icons/fi";
 
 // Sorted global log indexes; find the historical cursor without scanning the
 // entire filtered log on every playback tick.
@@ -35,6 +35,7 @@ export default function RuntimeLogPlayer({
   const loadRuntimeLogRef = useRef(onLoadRuntimeLog);
   loadRuntimeLogRef.current = onLoadRuntimeLog;
   const [expandedLanes, setExpandedLanes] = useState(() => new Set());
+  const [parallelCollapsed, setParallelCollapsed] = useState(false);
   const [fileReadError, setFileReadError] = useState("");
   const [showTimeline, setShowTimeline] = useState(false);
   const [timelineFollowing, setTimelineFollowing] = useState(true);
@@ -202,9 +203,16 @@ export default function RuntimeLogPlayer({
           {runtimePlayback.parallel && (
             <section className="runtime-parallel-lanes runtime-replay-lanes" aria-label={`Replay ${runtimePlayback.parallel.name} lanes`}>
               <div className="runtime-parallel-lanes-header">
-                <strong>{runtimePlayback.parallel.name}</strong>
+                <button type="button" className="runtime-parallel-collapse-toggle"
+                  aria-expanded={!parallelCollapsed}
+                  aria-label={`${parallelCollapsed ? "Expand" : "Collapse"} ${runtimePlayback.parallel.name} lanes`}
+                  onClick={() => setParallelCollapsed((value) => !value)}>
+                  {parallelCollapsed ? <FiChevronRight aria-hidden="true" /> : <FiChevronDown aria-hidden="true" />}
+                  <strong>{runtimePlayback.parallel.name}</strong>
+                </button>
                 <small>Recorded transitions</small>
               </div>
+              {!parallelCollapsed && <>
               <button type="button"
                 className={`runtime-lane-follow${!runtimePlayback.followedLane ? " selected" : ""}`}
                 aria-pressed={!runtimePlayback.followedLane}
@@ -220,9 +228,7 @@ export default function RuntimeLogPlayer({
                     <button type="button" className={`runtime-lane-follow${selected ? " selected" : ""}`}
                       aria-pressed={selected}
                       onClick={() => onRuntimeSelectLane?.(runtimePlayback.parallel.key, lane.id)} disabled={runtimePlayback.graphStale}>
-                      <span>{lane.name}<small>{lane.skill}</small></span>
-                      <span>{lane.uncertain ? "Last confirmed · uncertain" :
-                        lane.confirmed ? "Last target" : "Awaiting update"}</span>
+                      <span>{lane.name}{lane.skill && <small>{lane.skill}</small>}</span>
                     </button>
                     <button type="button" className="runtime-lane-expand"
                       aria-label={`${expanded ? "Collapse" : "Expand"} ${lane.name}`}
@@ -237,10 +243,11 @@ export default function RuntimeLogPlayer({
                   </div>
                   {expanded && <div className="runtime-lane-hierarchy">
                     {(lane.hierarchy || []).map((entry) => <div key={entry.id}>{entry.type}: {entry.name}</div>)}
-                    <div>{lane.skill}</div>
+                    {lane.skill && <div>{lane.skill}</div>}
                   </div>}
                 </div>;
               })}
+              </>}
             </section>
           )}
 

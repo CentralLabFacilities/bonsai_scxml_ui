@@ -200,6 +200,30 @@ export function cleanEventsForDeletedTransitions(
 }
 
 /**
+ * Restore the actual incoming target when a skill is moved into or out of a
+ * Parallel lane. Old imports and earlier drag implementations may represent
+ * the target as the Parallel entry with the real skill in boundary metadata.
+ * Boundary helpers are visualization only and will be rebuilt by the caller.
+ * Never retarget a genuine edge whose semantic destination is the Parallel.
+ */
+export function restoreIncomingTargetForReparent(edges, stateIds) {
+  const targets = stateIds instanceof Set ? stateIds : new Set([stateIds]);
+  return (edges || []).map((edge) => {
+    const data = edge?.data;
+    if (!data || data.boundaryInternalEdge || data.compoundInternalEdge ||
+      data.parallelInternalEdge || data.editorVisualProjection ||
+      String(edge.id || "").startsWith("edge-internal-boundary-")) return edge;
+    const originalTarget = data.boundaryOriginalTarget || data.compoundOriginalTarget || data.parallelOriginalTarget;
+    if (!targets.has(originalTarget)) return edge;
+    const nextData = { ...data };
+    delete nextData.boundaryOriginalTarget;
+    delete nextData.compoundOriginalTarget;
+    delete nextData.parallelOriginalTarget;
+    return { ...edge, target: originalTarget, targetHandle: null, data: nextData };
+  });
+}
+
+/**
  * Reparenting is different from wrapping an existing selection: only a move
  * INTO a new compound/lane invalidates incoming transitions whose logical
  * sources remain outside that destination scope. Outgoing and intra-scope

@@ -7,7 +7,10 @@ import {
 } from "../../utils/sharedSlotBindings.js";
 
 import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
-import { canonicalizeVisibleEdgeChanges, projectContainerTransitionGroups } from "../../utils/transitionVisualOwnership.js";
+import {
+  canonicalizeVisibleEdgeChanges, isBoundaryTransitionFragment,
+  projectContainerTransitionGroups, resolveBoundaryTransitionMembers,
+} from "../../utils/transitionVisualOwnership.js";
 import { isWildcardTransitionEvent } from "../../utils/transitionEvents";
 import { cleanEventsForDeletedStates, cleanEventsForDeletedTransitions, pruneTransitionEdgesForDeletedStates } from "../../utils/transitionDeletion";
 import { getLogicalEdgeSourceId, getLogicalEdgeSourceHandle } from "../../utils/transitionSemantics";
@@ -383,6 +386,10 @@ export function useEditorFlowChanges({
         for (const removal of groupedRemovals) {
           const group = projected.find((edge) => edge.id === removal.id && edge.data?.editorGroupedTransition);
           if (!group) continue;
+          // React Flow emits selected grouped-edge removals while deleting
+          // their target node. That deletion already prunes the transitions;
+          // opening member selection here is an unrelated, misleading dialog.
+          if (liveNodes.some((node) => node.id === group.data.editorGroupTargetId && node.selected)) continue;
           onOpenTransitionGroup?.({
             kind: "inspect",
             contextId: group.data.editorGroupContextId,
@@ -391,8 +398,32 @@ export function useEditorFlowChanges({
           });
         }
       }
+      // A single boundary point can stand for several distinct SCXML
+      // transitions. An explicit Delete must ask which members to remove,
+      // never silently delete all or simply do nothing.
+      const ambiguousBoundaryDeletes = new Set();
+      for (const change of changes) {
+        if (change.type !== "remove" || !change.explicit) continue;
+        const fragment = liveTransitionEdges.find((edge) => edge.id === change.id);
+        if (!isBoundaryTransitionFragment(fragment)) continue;
+        const members = resolveBoundaryTransitionMembers(fragment, liveTransitionEdges);
+        if (members.length <= 1) continue;
+        ambiguousBoundaryDeletes.add(change.id);
+        const targetIds = new Set(members.map((member) => member.target));
+        if (targetIds.size !== 1) continue; // Do not invent a group across targets.
+        const byId = new Map(liveNodes.map((node) => [node.id, node]));
+        let owner = byId.get(fragment.source);
+        while (owner && !["compound", "parallelLane"].includes(owner.type)) owner = byId.get(owner.parentId);
+        if (owner) onOpenTransitionGroup?.({
+          kind: "inspect",
+          contextId: owner.id,
+          targetId: members[0].target,
+          memberEdgeIds: members.map((member) => member.id),
+        });
+      }
       const remainingChanges = changes.filter((change) =>
-        !(change.type === "remove" && String(change.id).startsWith("container-group-")),
+        !(change.type === "remove" &&
+          (String(change.id).startsWith("container-group-") || ambiguousBoundaryDeletes.has(change.id))),
       );
       if (remainingChanges.length === 0) return;
       const canonicalChanges = canonicalizeVisibleEdgeChanges(

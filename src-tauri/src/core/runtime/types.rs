@@ -7,6 +7,9 @@ pub(crate) struct RuntimeLogDto {
     pub steps: Vec<RuntimeStepDto>,
     #[serde(default)]
     pub first_entry: Option<RuntimeEntryDto>,
+    /// Ordered OnEntry/OnExit observations, not just the first entered skill.
+    #[serde(default)]
+    pub state_events: Vec<RuntimeStateEventDto>,
     #[serde(default)]
     pub slot_samples: Vec<RuntimeSlotSampleDto>,
     #[serde(default)]
@@ -31,6 +34,16 @@ pub(crate) struct RuntimeEntryDto {
     pub timestamp: String,
     pub state: String,
     pub line: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RuntimeStateEventDto {
+    pub timestamp: String,
+    pub state: String,
+    pub line: usize,
+    /// "entered" or "exited" as written by the log parser.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

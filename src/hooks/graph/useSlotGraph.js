@@ -9,6 +9,7 @@ import {
 } from "../../utils/editorGraph";
 import { getAbsoluteNodePosition, getNodeSize } from "../../utils/editorGeometry";
 import { measureEditorTask } from "../../utils/editorPerf.js";
+import { slotDebug, isSlotDebugEnabled, summarizeSlotGraphState } from "../../utils/slotDebug.js";
 
 const isSlotCloneNode = (node) =>
   Boolean(node?.type === "slot" && node?.data?.isSlotClone && node?.data?.cloneOfNodeId);
@@ -26,8 +27,20 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
       const activeManualSlots = customManualSlots !== null ? customManualSlots : live.manualSlots;
       const activeSlotNodes = Array.isArray(customSlotNodes) ? customSlotNodes : live.slotNodes;
       const activeSlotEdges = Array.isArray(customSlotEdges) ? customSlotEdges : live.slotEdges;
+      if (isSlotDebugEnabled()) {
+        slotDebug("rebuild.inputs", {
+          custom: { nodes: Array.isArray(customNodes), manualSlots: customManualSlots !== null,
+            slotNodes: Array.isArray(customSlotNodes), slotEdges: Array.isArray(customSlotEdges) },
+          live: summarizeSlotGraphState(live),
+          effective: summarizeSlotGraphState({ nodes: targetNodes, manualSlots: activeManualSlots,
+            slotNodes: activeSlotNodes, slotEdges: activeSlotEdges }),
+        });
+      }
       metrics.states = targetNodes?.length || 0;
       if (!targetNodes?.length && !activeManualSlots?.length) {
+        slotDebug("rebuild.cleared-empty-input", {
+          nodeCount: targetNodes?.length || 0, manualSlotCount: activeManualSlots?.length || 0,
+        });
         updateGraph(({ slotNodes: currentSlotNodes, slotEdges: currentSlotEdges }) =>
           currentSlotNodes.length || currentSlotEdges.length ? { slotNodes: [], slotEdges: [] } : null,
         );
@@ -674,11 +687,31 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
       // removed slot still had an edge (or a new slot had no edge yet).
       // Compare against the latest document so a concurrent editor gesture
       // cannot be overwritten by the graph projection.
+      if (isSlotDebugEnabled()) {
+        slotDebug("rebuild.generated", {
+          generatedSlotNodeCount: generatedSlotNodes.length,
+          generatedSlotEdgeCount: newSlotEdges.length,
+          generatedEdges: newSlotEdges.slice(0, 35).map((edge) => ({ id: edge.id,
+            path: edge.data?.path, access: edge.data?.access, skillNodeId: edge.data?.skillNodeId,
+            source: edge.source, target: edge.target })),
+        });
+      }
       updateGraph(({ slotNodes: currentSlotNodes, slotEdges: currentSlotEdges }) => {
         const nextSlotNodes = reconcileSlotNodes(currentSlotNodes);
         const nextSlotEdges = reconcileSlotEdges(currentSlotEdges);
         metrics.changedSlotNodes = nextSlotNodes === currentSlotNodes ? 0 : 1;
         metrics.changedSlotEdges = nextSlotEdges === currentSlotEdges ? 0 : 1;
+        if (isSlotDebugEnabled()) {
+          slotDebug("rebuild.reconciled", {
+            previousNodeCount: currentSlotNodes.length,
+            previousEdgeCount: currentSlotEdges.length,
+            nextNodeCount: nextSlotNodes.length,
+            nextEdgeCount: nextSlotEdges.length,
+            changedSlotNodes: Boolean(metrics.changedSlotNodes),
+            changedSlotEdges: Boolean(metrics.changedSlotEdges),
+            removedEdgeIds: currentSlotEdges.filter((edge) => !nextSlotEdges.some((next) => next.id === edge.id)).slice(0, 35).map((edge) => edge.id),
+          });
+        }
         if (nextSlotNodes === currentSlotNodes && nextSlotEdges === currentSlotEdges) return null;
         return { slotNodes: nextSlotNodes, slotEdges: nextSlotEdges };
       });

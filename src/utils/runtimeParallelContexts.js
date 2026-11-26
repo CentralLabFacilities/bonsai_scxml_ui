@@ -56,7 +56,7 @@ export function describeParallelLane(lane, model) {
   const matches = state ? (model?.states.get(state) || []) : [];
   if (matches.length !== 1) {
     return {
-      skill: state || (lane.previouslyActive?.at(-1) || "No confirmed active skill"),
+      skill: state || lane.previouslyActive?.at(-1) || "",
       hierarchy: [],
       confirmed: false,
     };
@@ -89,21 +89,129 @@ export function describeParallelLane(lane, model) {
   return { skill, hierarchy: hierarchy.reverse(), confirmed: true };
 }
 
-/** Never use events after the selected frame. Only surface an older transition
- * when the entry into the current invocation of the parallel is recorded.
- * A prior invocation of the same parallel must not bleed into this run. */
+/** Return the exact, invocation-qualified owner for a runtime endpoint.
+ * Event names and short skill labels alone cannot identify a parallel lane. */
+function parallelOwnersOfState(model, state) {
+  const id = canonicalRuntimeId(state);
+  const matches = model.states.get(id) || model.containerStates?.get(id) || [];
+  if (matches.length !== 1) return [];
+  return enclosingParallels(matches[0].context, matches[0].group.id);
+}
+
+/** Map selectable history frames to their *owning* lanes, not the other
+ * concurrently active lanes in frame.activeStates. Transition sources carry
+ * the action; state-entry frames carry the entering skill. Unknown or
+ * ambiguous owners are omitted rather than assigned by event name. */
+export function indexParallelTimelineByLane(model, frames) {
+  const indices = new Map();
+  if (!model || !Array.isArray(frames)) return indices;
+  const ownerCache = new Map();
+  frames.forEach((frame, index) => {
+    const rawState = frame?.kind === "transition" ? frame.transition?.source : frame?.state;
+    const state = canonicalRuntimeId(rawState);
+    if (!state) return;
+    if (!ownerCache.has(state)) ownerCache.set(state, parallelOwnersOfState(model, state));
+    for (const owner of ownerCache.get(state)) {
+      if (!owner.lane?.id) continue;
+      const key = `${owner.key}:${owner.lane.id}`;
+      if (!indices.has(key)) indices.set(key, []);
+      indices.get(key).push(index);
+    }
+  });
+  return indices;
+}
+
+/** Stable, source-verified lane choices for historical Previous/Next.
+ * A lane can be selected even when the inspected snapshot is outside its
+ * Parallel, so the Run UI must not derive the picker from active lane rows. */
+export function listParallelHistoryLanes(model, laneIndices) {
+  if (!model || !laneIndices?.size) return [];
+  const choices = [];
+  const seen = new Set();
+  for (const context of model.contexts || []) {
+    const nodes = context.document?.tab?.nodes || [];
+    for (const parallel of nodes) {
+      if (parallel.type !== "parallel") continue;
+      const key = parallelKey({ node: parallel, context });
+      for (const lane of nodes) {
+        if (lane.type !== "parallelLane" || lane.parentId !== parallel.id) continue;
+        const value = `${key}:${lane.id}`;
+        if (seen.has(value) || !(laneIndices.get(value) || []).length) continue;
+        seen.add(value);
+        choices.push({
+          value, parallelKey: key, laneId: lane.id,
+          parallelName: parallel.data?.label || parallel.id,
+          laneName: lane.data?.label || lane.id,
+          eventCount: laneIndices.get(value).length,
+        });
+      }
+    }
+  }
+  return choices;
+}
+
+/** The engine does not necessarily emit a state_entered event for the Parallel
+ * container. In that case use recorded entries into its lanes, bounded by the
+ * last *confirmed* transition leaving this exact Parallel invocation.
+ * Never guess a lane from the event name or use an event after the cursor. */
+function parallelInvocationStart(model, view, history, frames, cursorSequence, ownersOfState) {
+  let lastExit = -Infinity;
+  for (const step of frames) {
+    const sequence = Number(step.sequence);
+    if (!step.transition || !Number.isFinite(sequence) || sequence > cursorSequence) continue;
+    const sourceOwners = ownersOfState(step.transition.source);
+    if (!sourceOwners.some((owner) => owner.key === view.key)) continue;
+    const targetOwners = ownersOfState(step.transition.target);
+    // An unresolved target cannot establish a Parallel exit.
+    const targetId = canonicalRuntimeId(step.transition.target);
+    const targetMatches = model.states.get(targetId) || model.containerStates?.get(targetId) || [];
+    if (targetMatches.length === 1 && !targetOwners.some((owner) => owner.key === view.key)) {
+      lastExit = Math.max(lastExit, sequence);
+    }
+  }
+
+  const entries = (history || []).filter((entry) => {
+    const sequence = Number(entry.sequence);
+    return Number.isFinite(sequence) && sequence > lastExit && sequence <= cursorSequence;
+  });
+  const parallelId = canonicalRuntimeId(view.node.data?.scxmlStateId || view.node.data?.label || view.node.id) + view.context.suffix;
+  const containerEntries = entries.filter((entry) => canonicalRuntimeId(entry.state) === parallelId);
+  if (containerEntries.length) return Number(containerEntries.at(-1).sequence);
+
+  // Some engines only announce the skills. An entry into a uniquely resolved
+  // lane is still recorded proof of activity in this parallel. Use the first
+  // such entry since its last confirmed exit, not the last lane to advance.
+  // Otherwise the first lane's highlight would disappear as siblings start.
+  const firstLaneEntry = entries.find((entry) => ownersOfState(entry.state)
+    .some((owner) => owner.key === view.key && owner.lane));
+  return firstLaneEntry ? Number(firstLaneEntry.sequence) : null;
+}
+
+/** Retain the last recorded transition *per lane*, independent of camera
+ * selection. A confirmed Parallel entry is preferred; lane entries are a
+ * conservative fallback for backends that never publish container entries.
+ * Historical cutoffs and recorded exits exclude older/future invocations. */
 export function lastConfirmedParallelLaneTransitions(model, views, frames, frame) {
   if (!model || !frame?.stateEntryHistory || !frames?.length) return [];
   const cursorSequence = Number(frame.sequence);
   if (!Number.isFinite(cursorSequence)) return [];
   const laneOwners = new Map();
+  // Event streams repeatedly reference the same few skill identities. Resolve
+  // each invocation-qualified owner once per projection, not 5,000 times.
+  const cachedOwners = new Map();
+  const ownersOfState = (state) => {
+    const id = canonicalRuntimeId(state);
+    if (!cachedOwners.has(id)) cachedOwners.set(id, parallelOwnersOfState(model, id));
+    return cachedOwners.get(id);
+  };
   for (const view of views || []) {
     if (view.exiting) continue;
-    const parallelId = canonicalRuntimeId(view.node.data?.scxmlStateId || view.node.data?.label || view.node.id) + view.context.suffix;
-    const entry = [...frame.stateEntryHistory].reverse().find((item) => canonicalRuntimeId(item.state) === parallelId);
-    if (!entry || !Number.isFinite(Number(entry.sequence))) continue;
+    const startSequence = parallelInvocationStart(
+      model, view, frame.stateEntryHistory, frames, cursorSequence, ownersOfState,
+    );
+    if (startSequence == null) continue;
     for (const lane of view.lanes) if (lane.id) {
-      laneOwners.set(`${view.key}:${lane.id}`, Number(entry.sequence));
+      laneOwners.set(`${view.key}:${lane.id}`, startSequence);
     }
   }
   if (!laneOwners.size) return [];
@@ -112,15 +220,14 @@ export function lastConfirmedParallelLaneTransitions(model, views, frames, frame
     const step = frames[index];
     const sequence = Number(step.sequence);
     if (!step.transition || !Number.isFinite(sequence) || sequence > cursorSequence) continue;
-    const sourceId = canonicalRuntimeId(step.transition.source);
-    const matches = model.states.get(sourceId) || model.containerStates?.get(sourceId) || [];
-    if (matches.length !== 1) continue;
-    const owner = parallelOf(matches[0].context, matches[0].group.id);
-    if (!owner?.lane) continue;
-    const key = `${owner.key}:${owner.lane.id}`;
-    const startSequence = laneOwners.get(key);
-    if (startSequence == null || sequence < startSequence || results.has(key)) continue;
-    results.set(key, step.transition);
+    const owners = ownersOfState(step.transition.source);
+    for (const owner of owners) {
+      if (!owner.lane) continue;
+      const key = `${owner.key}:${owner.lane.id}`;
+      const startSequence = laneOwners.get(key);
+      if (startSequence == null || sequence < startSequence || results.has(key)) continue;
+      results.set(key, step.transition);
+    }
   }
   return [...results.values()];
 }
@@ -169,10 +276,21 @@ export function getActiveParallelViews(model, activeStates, options = {}) {
         });
       }
     }
-    const lanes = [...view.lanes.values()].map((lane) => ({
-      ...lane,
-      status: lane.states.length ? "active" : view.exiting ? "exiting" : "pending",
-    }));
+    const structuralOrder = new Map(
+      (view.context.document.containers || [])
+        .filter((node) => node.type === "parallelLane" && node.parentId === view.node.id)
+        .map((node, index) => [node.id, index]),
+    );
+    const lanes = [...view.lanes.values()]
+      .sort((a, b) =>
+        (structuralOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+          (structuralOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER) ||
+        a.id.localeCompare(b.id),
+      )
+      .map((lane) => ({
+        ...lane,
+        status: lane.states.length ? "active" : view.exiting ? "exiting" : "pending",
+      }));
     return { ...view, lanes };
   });
 }
@@ -325,12 +443,12 @@ export function isRootTerminalState(workflow, state) {
 /**
  * Offline Replay has a transition log rather than the live engine's authoritative
  * active-state set. Project only *recorded, Rust-resolved* targets into lane
- * previews: an unseen lane is Awaiting update, never an invented active skill.
+ * previews: an unseen lane has no skill label. Never invent active skills.
  * Maintain one snapshot per resolved transition, with structural sharing for
  * unchanged parallel views. The same user-facing lane names and identities are
  * taken from the original editor graph as the live parallel presentation.
  */
-export function buildOfflineParallelFrames(steps = [], contexts = []) {
+export function buildOfflineParallelFrames(steps = [], contexts = [], firstEntry = null, stateEvents = []) {
   const byTab = new Map((contexts || []).map((context) => [
     context.tabId,
     {
@@ -355,10 +473,142 @@ export function buildOfflineParallelFrames(steps = [], contexts = []) {
     return null;
   };
 
+  // Legacy logs record an explicit first OnEntry even before the first
+  // transition. Use it only when it uniquely identifies a skill inside one
+  // lane; identical skill names across lanes are intentionally ambiguous.
+  // This is not an inference that every lane entered its initial state.
   let active = null;
+  const firstState = String(firstEntry?.state || "").trim();
+  const firstLine = Number(firstEntry?.line);
+  const firstTransitionLine = Number(steps?.[0]?.line);
+  if (firstState && (!Number.isFinite(firstLine) || !Number.isFinite(firstTransitionLine) || firstLine <= firstTransitionLine)) {
+    const candidates = [];
+    for (const [tabId, document] of byTab) {
+      for (const node of document.context.nodes || []) {
+        if (node.type !== "custom" || ![
+          node.data?.scxmlStateId, node.data?.fullSkillName, node.data?.label,
+        ].some((name) => String(name || "").trim() === firstState)) continue;
+        const owner = ownerOf(tabId, node.id);
+        if (owner) candidates.push({ owner, node });
+      }
+    }
+    if (candidates.length === 1) {
+      const { owner, node } = candidates[0];
+      const hierarchy = [];
+      let parent = owner.document.byId.get(node.parentId);
+      let guard = 0;
+      while (parent && guard++ < owner.document.byId.size) {
+        if (["compound", "submachine"].includes(parent.type)) hierarchy.push({
+          id: parent.id, name: parent.data?.label || parent.id, type: parent.type,
+        });
+        if (parent.id === owner.parallel.id) break;
+        parent = owner.document.byId.get(parent.parentId);
+      }
+      active = {
+        key: owner.key, tabId: owner.tabId, parallelId: owner.parallel.id,
+        name: owner.parallel.data?.label || owner.parallel.id,
+        lanes: (owner.document.context.nodes || [])
+          .filter((lane) => lane.type === "parallelLane" && lane.parentId === owner.parallel.id)
+          .map((lane) => ({
+            id: lane.id, name: lane.data?.label || lane.id,
+            skill: lane.id === owner.lane.id ? firstState : "",
+            targetNodeId: lane.id === owner.lane.id ? node.id : null,
+            lastEdgeId: null,
+            hierarchy: lane.id === owner.lane.id ? hierarchy.reverse() : [],
+            confirmed: lane.id === owner.lane.id,
+            uncertain: false,
+          })),
+      };
+    }
+  }
+  // Rust preserves every observed OnEntry/OnExit with its original log
+  // line. A legacy firstEntry can establish only one lane; concurrent initial
+  // skills need their own observations, independent of the followed camera.
+  const entriesByState = new Map();
+  for (const [tabId, document] of byTab) {
+    for (const node of document.context.nodes || []) {
+      if (node.type !== "custom") continue;
+      const owner = ownerOf(tabId, node.id);
+      if (!owner) continue;
+      for (const name of new Set([
+        node.data?.scxmlStateId, node.data?.fullSkillName, node.data?.label,
+      ].map((value) => String(value || "").trim()).filter(Boolean))) {
+        if (!entriesByState.has(name)) entriesByState.set(name, []);
+        entriesByState.get(name).push({ owner, node });
+      }
+    }
+  }
+  const eventOwner = (state) => {
+    const candidates = entriesByState.get(String(state || "").trim()) || [];
+    return candidates.length === 1 ? candidates[0] : null;
+  };
+  const startParallel = (owner) => ({
+    key: owner.key,
+    tabId: owner.tabId,
+    parallelId: owner.parallel.id,
+    name: owner.parallel.data?.label || owner.parallel.id,
+    lanes: (owner.document.context.nodes || [])
+      .filter((lane) => lane.type === "parallelLane" && lane.parentId === owner.parallel.id)
+      .map((lane) => ({
+        id: lane.id, name: lane.data?.label || lane.id,
+        skill: "", targetNodeId: null, lastEdgeId: null,
+        hierarchy: [], confirmed: false, uncertain: false,
+      })),
+  });
+  const hierarchyFor = (owner, node) => {
+    const hierarchy = [];
+    let parent = owner.document.byId.get(node.parentId);
+    let guard = 0;
+    while (parent && guard++ < owner.document.byId.size) {
+      if (["compound", "submachine"].includes(parent.type)) hierarchy.push({
+        id: parent.id, name: parent.data?.label || parent.id, type: parent.type,
+      });
+      if (parent.id === owner.parallel.id) break;
+      parent = owner.document.byId.get(parent.parentId);
+    }
+    return hierarchy.reverse();
+  };
+  const applyStateEvent = (event) => {
+    const match = eventOwner(event?.state);
+    if (!match) return; // Never guess from an ambiguous skill label.
+    const { owner, node } = match;
+    if (event.kind === "entered") {
+      if (!active || active.key !== owner.key) active = startParallel(owner);
+      active = {
+        ...active,
+        lanes: active.lanes.map((lane) => lane.id === owner.lane.id ? {
+          ...lane,
+          skill: String(event.state), targetNodeId: node.id,
+          hierarchy: hierarchyFor(owner, node), confirmed: true, uncertain: false,
+        } : lane),
+      };
+    } else if (event.kind === "exited" && active?.key === owner.key) {
+      // A log without an exit retains its last observed skill. An explicit
+      // exit clears only that skill, not a sibling lane or the whole Parallel.
+      active = {
+        ...active,
+        lanes: active.lanes.map((lane) =>
+          lane.id === owner.lane.id && lane.targetNodeId === node.id
+            ? { ...lane, skill: "", targetNodeId: null, hierarchy: [], confirmed: false }
+            : lane),
+      };
+    }
+  };
+  let stateEventIndex = 0;
+  const orderedEvents = (stateEvents || []).filter((event) =>
+    Number.isFinite(Number(event?.line)) && Number(event.line) > 0,
+  ).sort((a, b) => Number(a.line) - Number(b.line));
   const frames = [];
   const stepScopes = [];
   for (const step of steps || []) {
+    // Only recorded observations at or before this transition belong in
+    // its historical frame. Looking ahead would invent concurrent activity.
+    const stepLine = Number(step?.line);
+    while (Number.isFinite(stepLine) && stateEventIndex < orderedEvents.length &&
+        Number(orderedEvents[stateEventIndex].line) <= stepLine) {
+      applyStateEvent(orderedEvents[stateEventIndex]);
+      stateEventIndex += 1;
+    }
     const source = ownerOf(step?.tabId, step?.sourceNodeId);
     const target = ownerOf(step?.tabId, step?.targetNodeId);
     const scope = source || target;
@@ -378,7 +628,7 @@ export function buildOfflineParallelFrames(steps = [], contexts = []) {
           .map((lane) => ({
             id: lane.id,
             name: lane.data?.label || lane.id,
-            skill: "Awaiting update",
+            skill: "",
             targetNodeId: null,
             lastEdgeId: null,
             hierarchy: [],

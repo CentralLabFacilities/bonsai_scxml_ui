@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { revalidateWorkflowSources } from "../../tauri-client.js";
 import { reconcileWorkflowInterface } from "../../utils/workflowInterface.js";
 import { notifyFileValidationErrors } from "../../utils/fileLocalScxmlValidation.js";
+import { slotDebug } from "../../utils/slotDebug.js";
 
 const sourceKey = (src, currentFilePath) => JSON.stringify([src, currentFilePath || null]);
 const tabSource = (tab) => tab.diskSource || { src: tab.filePath, currentFilePath: null };
@@ -79,7 +80,22 @@ export function useExternalWorkflowChanges(options) {
     context.updateTab(live.id, (current) =>
       sameDocument(current, live) && current.nodes === live.nodes ? { nodes: next } : null,
     );
-    context.checkSlotConnection?.(next);
+    // This scheduler refreshes *all* open documents. updateTab is scoped to
+    // live.id, but checkSlotConnection writes to the currently active graph.
+    // Passing a background parent tab's nodes while editing a child clears
+    // the child's valid slot edges. Reproject only the active document.
+    const active = context.getTabSnapshot();
+    if (active?.id === live.id && active.documentGeneration === live.documentGeneration) {
+      context.checkSlotConnection?.(next);
+    } else {
+      slotDebug("external-interface.slot-refresh-background", {
+        refreshedTabId: live.id,
+        refreshedGeneration: live.documentGeneration,
+        activeTabId: active?.id || null,
+        activeGeneration: active?.documentGeneration ?? null,
+        slotProjectionPreserved: true,
+      });
+    }
   }, []);
 
   const reconcileParents = useCallback(() => {

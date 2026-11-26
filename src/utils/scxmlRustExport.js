@@ -78,9 +78,11 @@ const normalizeParameter = (parameter) => {
     // them would change the value on every save/configuration sync.
     expression: canonicalString
       ? trimmed
-      : serializeEditorValueForScxml(rawExpression, {
-          preserveReferenceMarker: true,
-        }),
+      : /^@[A-Za-z_#][\w:.-]*$/.test(trimmed)
+        ? `'${trimmed}'`
+        : serializeEditorValueForScxml(rawExpression, {
+            preserveReferenceMarker: true,
+          }),
   };
 };
 
@@ -124,6 +126,13 @@ const normalizeNode = (node) => {
     containerTransitionOrder: (node?.data?.containerTransitionOrder || []).map(String),
     x: Number(node?.position?.x || 0),
     y: Number(node?.position?.y || 0),
+    // Store the expanded frame size, not the small collapsed presentation box.
+    editorWidth: ["compound", "parallel"].includes(node?.type)
+      ? Number(node?.data?.expandedContainerSize?.width || node?.style?.width || node?.width || 0) || null
+      : null,
+    editorHeight: ["compound", "parallel"].includes(node?.type)
+      ? Number(node?.data?.expandedContainerSize?.height || node?.style?.height || node?.height || 0) || null
+      : null,
     editorPositions: (node?.data?.editorClonePositions || []).map(normalizeEditorPosition),
   };
 };

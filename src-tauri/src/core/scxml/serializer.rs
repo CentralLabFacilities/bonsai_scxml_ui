@@ -359,6 +359,15 @@ fn render_editor_metadata(state: &State, depth: usize, output: &mut String) {
         }
     }
 
+    if let (Some(width), Some(height)) = (state.editor.width, state.editor.height) {
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            output.push_str(&format!(
+                "{}    <editor:size width=\"{}\" height=\"{}\"/>\n",
+                indent, format_number(width), format_number(height)
+            ));
+        }
+    }
+
     for route in &state.editor.edge_targets {
         output.push_str(&format!(
             "{}    <editor:edgeTarget event=\"{}\" target=\"{}\" occurrence=\"{}\" instance=\"{}\"/>\n",

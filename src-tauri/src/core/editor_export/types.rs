@@ -60,6 +60,10 @@ pub(crate) struct EditorExportNodeDto {
     #[serde(default)]
     pub y: f64,
     #[serde(default)]
+    pub editor_width: Option<f64>,
+    #[serde(default)]
+    pub editor_height: Option<f64>,
+    #[serde(default)]
     pub editor_positions: Vec<EditorExportPositionDto>,
 }
 

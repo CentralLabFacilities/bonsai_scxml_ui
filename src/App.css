@@ -1486,6 +1486,10 @@
 
 .event-name {
   font-size: 12px;
+  margin-left: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .slot-node {
@@ -10663,6 +10667,29 @@ dialog.skill-paste-choice-overlay {
   accent-color: #d4a500;
   cursor: pointer;
 }
+/* Historical lane selection narrows Previous/Next, never the global log. */
+.runtime-lane-history-filter {
+  display: inline-flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  font-size: 11px;
+  color: #334155;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+.runtime-lane-history-filter:hover {
+  background: #e2e8f0;
+}
+.runtime-lane-history-filter:focus-visible {
+  outline: 2px solid #0284c7;
+  outline-offset: 2px;
+}
 .runtime-event-timeline-navigation {
   display: flex;
   align-items: center;
@@ -12564,7 +12591,11 @@ dialog.transition-group-dialog-overlay {
 .transition-group-nested-children { padding-left: 6px; }
 /* Source-local SCXML order, independent from success/error/fatal event sorting. */
 .event-order-indicator {
-  margin-left: auto;
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  margin-left: 0;
   padding: 1px 3px;
   border-radius: 4px;
   background: rgba(100, 116, 139, .12);
@@ -12825,10 +12856,24 @@ dialog.container-delete-dialog-overlay::backdrop {
   justify-content: space-between;
   font-size: 12px;
 }
-.runtime-lane-historical,
-.runtime-lane-paused {
-  font-size: 11px;
-  color: #92400e;
+.runtime-parallel-collapse-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #0f172a;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.runtime-parallel-collapse-toggle svg { flex: 0 0 auto; }
+.runtime-parallel-collapse-toggle:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 .runtime-parallel-lane-row .runtime-lane-follow { flex: 1; }
 .runtime-lane-follow {
@@ -12854,7 +12899,7 @@ dialog.container-delete-dialog-overlay::backdrop {
   white-space: nowrap;
   color: #475569;
 }
-.runtime-lane-follow span:last-child { flex: none; color: #64748b; font-size: 11px; }
+.runtime-lane-follow > span + span { flex: none; color: #64748b; font-size: 11px; }
 .runtime-lane-follow.selected { border-color: #2563eb; background: #eff6ff; }
 .runtime-lane-expand {
   display: grid;
@@ -12874,6 +12919,67 @@ dialog.container-delete-dialog-overlay::backdrop {
   color: #475569;
   overflow-wrap: anywhere;
 }
+/* Compact live Run lane list. Camera target selection and the Run-header
+   Autofocus toggle are independent; Replay retains its own detailed layout. */
+.runtime-run-parallel {
+  gap: 4px;
+  padding: 7px 8px;
+}
+.runtime-run-parallel .runtime-parallel-lanes-header {
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+}
+.runtime-run-parallel .runtime-parallel-collapse-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.runtime-run-parallel .runtime-parallel-collapse-toggle strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runtime-run-parallel .runtime-run-overview-select {
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 5px;
+  padding: 4px 7px;
+  color: #475569;
+  font-size: 11px;
+  cursor: pointer;
+}
+.runtime-run-parallel .runtime-run-overview-select.selected {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+.runtime-run-parallel .runtime-run-overview-select:focus-visible,
+.runtime-run-parallel .runtime-run-lane:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+.runtime-run-parallel-rows {
+  display: grid;
+  gap: 3px;
+}
+.runtime-run-parallel .runtime-run-lane {
+  min-height: 31px;
+  padding: 5px 9px;
+  gap: 10px;
+}
+.runtime-run-lane-name,
+.runtime-run-lane-skill {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runtime-run-lane-name { flex: 0 1 48%; font-weight: 600; }
+.runtime-run-lane-skill { flex: 1 1 auto; text-align: right; color: #475569; }
+.runtime-run-lane.selected .runtime-run-lane-skill { color: #1d4ed8; }
+
 .react-flow__node.runtime-followed-lane {
   outline: 2px solid #2563eb;
   outline-offset: 4px;
@@ -12988,3 +13094,81 @@ dialog.container-delete-dialog-overlay::backdrop {
   stroke-dasharray: 8 5 !important;
   opacity: 0.65;
 }
+
+/* One searchable manual-event input, not a second dropdown alongside it. */
+.runtime-commander-event-entry { position: relative; flex: 1 1 auto; display: block; min-width: 0; }
+.runtime-commander-event-entry > .ui-input { display: block; width: 100%; box-sizing: border-box; }
+.runtime-commander-event-entry > .runtime-commander-event-options { left: 0; right: 0; width: 100%; box-sizing: border-box; }
+
+/* Loading can always be retried while connected. The hover state makes that
+   affordance visible without competing with ongoing operation status. */
+.runtime-commander-primary-actions > button.runtime-commander-load-busy:not(:hover) { opacity: .56; }
+.runtime-commander-primary-actions > button.runtime-commander-load-busy:hover { opacity: 1; }
+
+/* Explicit global Run camera control; lane buttons own history selection. */
+.runtime-autofocus-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 5px 7px;
+  font-size: 11px;
+  color: #334155;
+  cursor: pointer;
+}
+.runtime-autofocus-button.enabled { border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
+.runtime-autofocus-button:hover { background: #dbeafe; }
+.runtime-autofocus-button:focus-visible { outline: 2px solid #0284c7; outline-offset: 2px; }
+
+/* Run regression: prevent overlapping compact lane rows and keep the close
+   control reachable during long timelines / while a request is in flight. */
+.runtime-run-parallel-rows {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.runtime-run-parallel .runtime-run-lane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 0;
+  line-height: 1.4;
+}
+.runtime-run-parallel .runtime-run-lane > .runtime-run-lane-name,
+.runtime-run-parallel .runtime-run-lane > .runtime-run-lane-skill {
+  flex: initial;
+  min-width: 0;
+}
+.runtime-commander-main {
+  min-height: 0;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.runtime-commander-main-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: #ffffff;
+}
+/* A loading HTTP request must not look identical to an initialized workflow. */
+.runtime-commander-status-pill.loading {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #3730a3;
+}
+.runtime-commander-status-pill.loading .runtime-commander-status-dot { background: #6366f1; }
+.runtime-commander-status-pill.loaded {
+  background: #f0fdfa;
+  border-color: #99f6e4;
+  color: #115e59;
+}
+.runtime-commander-status-pill.loaded .runtime-commander-status-dot { background: #0d9488; }

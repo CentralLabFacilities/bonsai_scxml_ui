@@ -343,6 +343,7 @@ function RuntimeContextLabel({ label }) {
 }
 
 function RuntimeSnapshotLabel({ entry, invocationSuffixes = [] }) {
+  if (entry?.kind === "stop") return <span>{entry.statusDerived ? "Stop · status-derived" : "Stop"}</span>;
   const transition = entry?.transition;
   if (!transition) {
     const state = runtimeSnapshotStateLabel(entry?.state, invocationSuffixes);
@@ -385,8 +386,9 @@ function RuntimeEventHistory({ timeline, orderedFrames, selectedOrder, onSeek, o
           className="runtime-drawer-live-button"
           type="button"
           onClick={onLive}
-          disabled={!orderedFrames.length}
+          disabled={!orderedFrames.length || Boolean(timeline?.stopConfirmed)}
           aria-pressed={Boolean(timeline?.watching)}
+          title={timeline?.stopConfirmed ? "No live execution after Stop" : "Return to Live"}
         >
           Live
         </button>

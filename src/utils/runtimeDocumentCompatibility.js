@@ -4,9 +4,11 @@
  * invalidate its highlight and camera projection.
  *
  * Fingerprints come from getWorkflowDocumentFingerprint(), whose normalized
- * node records contain x/y and editorPositions for save/reload. Every other
- * field (including node IDs, parent IDs, parameters, transitions and slots)
- * remains part of the comparison. Do not relax the document-generation and
+ * node records contain x/y, expanded-frame sizes and editorPositions, and
+ * slot definitions contain clone/layout positions. These are presentation
+ * metadata, not execution semantics. Every other field (including node IDs,
+ * parent IDs, parameters, transitions, slot XPaths and inheritance) remains
+ * part of the comparison. Do not relax the document-generation and
  * file-identity checks in useLiveExecution.
  */
 export function sameRuntimeDocumentIgnoringPositions(loadedFingerprint, currentFingerprint) {
@@ -22,18 +24,19 @@ export function sameRuntimeDocumentIgnoringPositions(loadedFingerprint, currentF
       ...document,
       nodes: document.nodes.map((node) => {
         if (!node || typeof node !== "object" || Array.isArray(node)) return node;
-        const { x: _x, y: _y, editorPositions, ...rest } = node;
-        return {
-          ...rest,
-          editorPositions: Array.isArray(editorPositions)
-            ? editorPositions.map((position) => {
-                if (!position || typeof position !== "object" || Array.isArray(position)) return position;
-                const { x: _x, y: _y, ...identity } = position;
-                return identity;
-              })
-            : editorPositions,
-        };
+        const {
+          x: _x, y: _y, editorWidth: _width, editorHeight: _height,
+          editorPositions: _positions, ...rest
+        } = node;
+        return rest;
       }),
+      slotDefinitions: Array.isArray(document.slotDefinitions)
+        ? document.slotDefinitions.map((slot) => {
+            if (!slot || typeof slot !== "object" || Array.isArray(slot)) return slot;
+            const { positions: _positions, ...semanticDefinition } = slot;
+            return semanticDefinition;
+          })
+        : document.slotDefinitions,
     });
     return JSON.stringify(withoutPositions(loaded)) === JSON.stringify(withoutPositions(current));
   } catch {

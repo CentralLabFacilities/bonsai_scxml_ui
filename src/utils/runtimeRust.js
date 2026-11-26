@@ -93,6 +93,7 @@ export const buildRuntimeReplayRequest = (runtimeLog, contexts = []) => ({
   runtimeLog: {
     steps: runtimeLog?.steps || [],
     firstEntry: runtimeLog?.firstEntry || null,
+    stateEvents: runtimeLog?.stateEvents || [],
     slotSamples: runtimeLog?.slotSamples || [],
     parameterSamples: runtimeLog?.parameterSamples || [],
     dataSamples: runtimeLog?.dataSamples || [],

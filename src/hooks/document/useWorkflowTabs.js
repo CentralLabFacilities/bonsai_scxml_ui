@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { getWorkflowDocumentFingerprint } from "../../utils/scxmlRustExport.js";
 import { isEditorShortcutBlocked } from "../interaction/useGlobalEditorShortcuts.js";
 import { getWorkflowFileKey } from "../../utils/workflowLoader.js";
+import { slotDebug, isSlotDebugEnabled, summarizeSlotGraphState } from "../../utils/slotDebug.js";
 
 const checkpointTab = (tab) => ({
   ...tab,
@@ -444,6 +445,10 @@ export function useWorkflowTabs({
         globalDataModel: tab.globalDataModel || [],
         inheritedGlobalDataModel: tab.inheritedGlobalDataModel || [],
       };
+      slotDebug("tabs.load-tab", { tabId: tab.id, generation: tab.documentGeneration,
+        from: activeEditorStateRef.current?.activeTabId,
+        incoming: isSlotDebugEnabled() ? summarizeSlotGraphState(nextDocument) : null,
+        outgoing: isSlotDebugEnabled() ? summarizeSlotGraphState(getDocumentSnapshot()) : null });
       activeEditorStateRef.current = {
         ...nextDocument,
         activeTabId: tab.id,

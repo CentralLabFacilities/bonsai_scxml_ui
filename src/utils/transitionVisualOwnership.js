@@ -123,7 +123,7 @@ export function canonicalizeVisibleEdgeChanges(changes = [], semanticEdges = [],
       // Node deletion also causes React Flow to emit removals for its
       // connected visual fragments. Only an explicitly selected owner
       // means the user intended to delete the shared transition itself.
-      if (change.id !== canonical.id && !canonical.selected) continue;
+      if (change.id !== canonical.id && !canonical.selected && !change.explicit) continue;
       next = { ...change, id: canonical.id };
     } else if (
       change.type !== "remove" &&

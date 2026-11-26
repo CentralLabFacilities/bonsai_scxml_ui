@@ -70,6 +70,8 @@ import {
 import { traceSlot, summarizeSlot, slotTraceEnabled } from "./utils/slotReplayTrace.js";
 import { useLiveExecution, resolveRuntimeSkill, resolveRuntimeSnapshotLocation } from "./hooks/editor/useLiveExecution.js";
 import { useRuntimeEventTimeline } from "./hooks/editor/useRuntimeEventTimeline.js";
+import { historicalSnapshotCameraNodeIds, historicalCameraNodesVisible, historicalCameraNodesMeasured, traceRuntimeHistory, inspectedSubMachineSourceMatches } from "./utils/runtimeSnapshotNavigation.js";
+import { isRuntimeStopEvent, runCanvasMayHighlight } from "./utils/runtimeRunLifecycle.js";
 import RuntimeAssignmentsDrawer, { RuntimeAssignmentsLedge } from "./components/inspector/RuntimeAssignmentsDrawer.jsx";
 import { decorateLiveRuntimeNodes } from "./utils/runtimeLiveValues.js";
 import { getRefreshableSkillNodeIds } from "./utils/skillDefinitionRefresh.js";
@@ -116,11 +118,26 @@ function AppContent() {
   const [runtimeManualSkillSelection, setRuntimeManualSkillSelection] = useState(false);
   // Explicitly refocus a selected historical snapshot without making ordinary timeline seeking move the camera.
   const [runtimeFocusRequest, setRuntimeFocusRequest] = useState(0);
+  // Explicit camera owner for a historical event, resolved in the correct
+  // sourced document only after its canvas is ready.
+  const [runtimeHistoricalFocusTarget, setRuntimeHistoricalFocusTarget] = useState(null);
+  // A click on historical Overview focuses the parallel itself; ordinary
+  // timeline scrubbing still focuses the selected snapshot.
+  const [runtimeHistoryOverviewKey, setRuntimeHistoryOverviewKey] = useState(null);
   const [runtimeFocusSuspensionRequest, setRuntimeFocusSuspensionRequest] = useState(0);
   const [runtimeFocusResumeRequest, setRuntimeFocusResumeRequest] = useState(0);
   const [snapshotNavigation, setSnapshotNavigation] = useState(null);
+  // Navigation requests must never reuse an identity after a completed seek:
+  // an older sub-SM open can resolve after a newer historical selection.
+  const snapshotNavigationSequenceRef = useRef(0);
   const snapshotOpenAttemptRef = useRef(null);
+  const pendingHistoricalFocusNodeIdsRef = useRef([]);
+  const [historicalNodeMeasurementRevision, setHistoricalNodeMeasurementRevision] = useState(0);
   const [liveExecution, setLiveExecution] = useState(null);
+  // This indicates a Run has actually started, not that Stop was *requested*.
+  // Only a confirmed STOPPED terminal status ends Live presentation. Historical
+  // frames are projected independently and remain inspectable after Stop.
+  const [runHighlightEnabled, setRunHighlightEnabled] = useState(false);
   const [runtimeExpandedContainers, setRuntimeExpandedContainers] = useState({});
   // Container resizing updates frame geometry continuously but defers
   // expensive transition routing until the completed layout is committed.
@@ -167,6 +184,18 @@ function AppContent() {
     seedBaseline: seedRuntimeBaseline,
     confirmResume: confirmRuntimeResume,
   } = useRuntimeEventTimeline();
+  // STOPPED confirmation ends Live highlighting; a historical selection still
+  // paints its as-of configuration. Closing Run revokes both projections.
+  const historicalRunSelection = !runtimeEventTimeline.watching && Boolean(selectedRuntimeFrame);
+  const historicalRunSelectionRef = useRef(historicalRunSelection);
+  historicalRunSelectionRef.current = historicalRunSelection;
+  const runPresentationEnabled = runCanvasMayHighlight({
+    windowOpen: isRuntimeCommanderOpen,
+    hasFrame: Boolean(selectedRuntimeFrame),
+    watching: runtimeEventTimeline.watching,
+    started: runHighlightEnabled,
+    confirmedStopped: runtimeEventTimeline.stopConfirmed,
+  });
   // Fast automatic transitions may enter the next state before React paints.
   // Keep the transition's canvas highlight briefly without delaying events.
   const runtimeMemory = useRuntimeMemorySlots();
@@ -180,6 +209,14 @@ function AppContent() {
   const runtimeTransitionTimerRef = useRef(null);
   const handleRuntimeEvent = useCallback(
     (message) => {
+      if (message.historicalOnly) {
+        // The engine is already stopped. A provably earlier buffered event
+        // may repair history, but must never repaint the Live frontier.
+        ingestRuntimeEvent(message);
+        return;
+      }
+      if (message.type === "started") setRunHighlightEnabled(true);
+      if (isRuntimeStopEvent(message)) setRunHighlightEnabled(false);
       if (message.type === "started") {
         resetRuntimeEvents();
         if (!runtimeMemoryRef.current.consumePreparedStart()) runtimeMemoryRef.current.reset();
@@ -310,6 +347,21 @@ function AppContent() {
   useEffect(() => () => clearTimeout(runtimeTransitionTimerRef.current), []);
 
   const flowStore = useStoreApi();
+  // A reopened sub-SM can have a settled, saved viewport while its child skill
+  // is not yet measured (especially with viewport culling). Wake the pending
+  // snapshot focus once every requested target has real React Flow bounds.
+  useEffect(() => {
+    if (!snapshotNavigation) return undefined;
+    let notified = false;
+    return flowStore.subscribe((state) => {
+      const ids = pendingHistoricalFocusNodeIdsRef.current;
+      if (!notified && historicalCameraNodesMeasured(ids, state.nodeLookup)) {
+        notified = true;
+        traceRuntimeHistory("canvas.targets-measured", { token: snapshotNavigation.token, tabId: activeTabId, ids });
+        setHistoricalNodeMeasurementRevision((revision) => revision + 1);
+      }
+    });
+  }, [snapshotNavigation, flowStore]);
   const cancelFlowConnection = useCallback(() => flowStore.getState().cancelConnection(), [flowStore]);
   const {
     skills,
@@ -626,7 +678,7 @@ function AppContent() {
     setControlPointInsertRequest,
   });
 
-  const { screenToFlowPosition, fitView, getNodes, setCenter } = useReactFlow();
+  const { screenToFlowPosition, fitView, getNodes, setCenter, getViewport, setViewport } = useReactFlow();
 
   const {
     hasGraphClipboard,
@@ -1374,12 +1426,24 @@ function AppContent() {
 
   const handleExecutionUpdate = useCallback(
     (update) => {
-      if (update.action === "load") setRuntimeExpandedContainers({});
+      if (update.action === "load") {
+        setRuntimeExpandedContainers({});
+        setRunHighlightEnabled(false);
+      }
+      if (update.action === "load" || (!update.workflow && update.action !== "stop")) setRunHighlightEnabled(false);
+      if (["start", "resume"].includes(update.action) && update.workflow) setRunHighlightEnabled(true);
       if (update.action === "load" && update.workflow) {
         collapseLibraryRef.current();
         liveRunRef.current = { workflow: update.workflow, tabsSnapshot: update.tabsSnapshot || [update.workflow] };
       }
       if (update.followCamera !== undefined) {
+        if (update.followCamera === false) {
+          // An explicit Autofocus-off action cancels pending async snapshot
+          // navigation but leaves the selected historical frame untouched.
+          snapshotOpenAttemptRef.current = null;
+          setSnapshotNavigation(null);
+          setRuntimeHistoricalFocusTarget(null);
+        }
         liveOptionsRef.current = {
           ...liveOptionsRef.current,
           followCamera: update.followCamera,
@@ -1396,9 +1460,13 @@ function AppContent() {
         setActiveMode("overview");
       }
       if (!update.workflow || update.action === "stop" || update.action === "load") {
-        if (update.action === "stop" || !update.workflow) {
-          setRuntimeExpandedContainers((current) => (Object.keys(current).length ? {} : current));
-          setLiveExecution(null);
+        if (update.action === "load" || (!update.workflow && update.action !== "stop")) {
+          // Keep a deliberately selected historical frame on screen after
+          // Stop. The live-presentation gate clears stale Live activity instead.
+          if (!historicalRunSelectionRef.current) {
+            setRuntimeExpandedContainers((current) => (Object.keys(current).length ? {} : current));
+            setLiveExecution(null);
+          }
         }
         return;
       }
@@ -1412,10 +1480,20 @@ function AppContent() {
   );
 
   const switchTabManually = useCallback((tabId) => {
-    if (tabId !== activeTabId) suspendLiveAutofocus();
+    if (tabId !== activeTabId) {
+      traceRuntimeHistory("seek.cancelled", { reason: "manual-tab-change", from: activeTabId, to: tabId });
+      // A historical seek may still be waiting for an async child open. Manual
+      // navigation must win; keep its historical timeline position unchanged.
+      setSnapshotNavigation(null);
+      snapshotOpenAttemptRef.current = null;
+      setRuntimeHistoricalFocusTarget(null);
+      suspendLiveAutofocus();
+    }
     switchTab(tabId);
   }, [activeTabId, switchTab, suspendLiveAutofocus]);
   const requestRuntimeCameraFocus = useCallback(() => {
+    // A manual refocus uses the current projection, not an old snapshot owner.
+    setRuntimeHistoricalFocusTarget(null);
     setRuntimeFocusRequest((token) => token + 1);
   }, []);
 
@@ -1423,8 +1501,10 @@ function AppContent() {
     markRuntimeGap();
   }, [markRuntimeGap]);
   const handleRuntimeReset = useCallback(() => {
+    setRunHighlightEnabled(false);
     setSnapshotNavigation(null);
     snapshotOpenAttemptRef.current = null;
+    setRuntimeHistoricalFocusTarget(null);
     resetRuntimeEvents();
     runtimeMemoryRef.current.reset();
     runtimeSkillEntriesRef.current.clear();
@@ -1439,7 +1519,9 @@ function AppContent() {
 
   useEffect(() => {
     const loaded = liveRunRef.current;
-    if (!loaded || !selectedRuntimeFrame) {
+    // The selected history frame is eligible even after Stop, but a closed Run
+    // must never reconstruct its projection from an old queued frame.
+    if (!runPresentationEnabled || !loaded || !selectedRuntimeFrame) {
       setLiveExecution(null);
       return;
     }
@@ -1460,11 +1542,13 @@ function AppContent() {
       followCamera: true,
       ...liveOptionsRef.current,
       snapshot: {
-        status: runtimeEventTimeline.watching ? runtimeEventTimeline.status : "RUNNING",
+        status: runtimeEventTimeline.watching ? runtimeEventTimeline.status
+          : selectedRuntimeFrame.kind === "stop" ? "STOPPED" : "RUNNING",
         currentStates,
         manualReadyStates: runtimeEventTimeline.watching ? runtimeEventTimeline.manualReadyStates : [],
         transition,
         transitions,
+        state: selectedRuntimeFrame.state,
         enteredStates: selectedRuntimeFrame.enteredStates || [],
         exitedStates: selectedRuntimeFrame.exitedStates || [],
         exitingStates: selectedRuntimeFrame.exitingStates || [],
@@ -1477,9 +1561,12 @@ function AppContent() {
       },
       action: "event_snapshot",
       focusRequest: runtimeFocusRequest,
+      historicalFocusTarget: runtimeHistoricalFocusTarget,
       watching: runtimeEventTimeline.watching,
+      historyOverviewKey: runtimeHistoryOverviewKey,
     });
   }, [
+    runPresentationEnabled,
     selectedRuntimeFrame,
     runtimeEventTimeline.index,
     runtimeEventTimeline.watching,
@@ -1487,6 +1574,8 @@ function AppContent() {
     runtimeEventTimeline.manualReadyStates,
     recentRuntimeTransition,
     runtimeFocusRequest,
+    runtimeHistoricalFocusTarget,
+    runtimeHistoryOverviewKey,
   ]);
 
   const { handleNodesChange, handleVisibleEdgesChange } = useEditorFlowChanges({
@@ -1818,13 +1907,16 @@ function AppContent() {
     liveActive,
     unresolvedStates,
     runtimeParallelViews,
+    runtimeLaneTimelineIndices,
     runtimeExitedParallelKeys,
     runtimeActiveSubMachines,
     snapshotInvocationSuffixes,
     runtimeTabContexts,
     runtimeParameterNodeIds,
   } = useLiveExecution({
-    liveExecution: runtimeLog ? null : liveExecution,
+    // Closing Run is a hard presentation boundary: even an in-flight update
+    // cannot keep parallel-lane nodes or transitions highlighted on the canvas.
+    liveExecution: runPresentationEnabled && !runtimeLog ? liveExecution : null,
     runtimeTimeline: runtimeEventTimeline,
     onOpenSubMachine: handleOpenSubMachine,
     onExpandContainer: expandRuntimeContainer,
@@ -1835,6 +1927,8 @@ function AppContent() {
     visibleNodes: playbackVisibleNodes,
     visibleEdges: playbackVisibleEdges,
     fitView,
+    getViewport,
+    setViewport,
     switchTab,
     getActiveDocumentIdentity,
     canvasReadyIdentity,
@@ -1858,25 +1952,50 @@ function AppContent() {
   // Select the historical event immediately, then navigate only after its
   // owning document is ready. Child tabs may still be opening asynchronously;
   // never resolve a parent Wait by matching the child's short `Wait` label.
-  const focusRuntimeSnapshot = useCallback((index) => {
+  const focusRuntimeSnapshot = useCallback((index, options = {}) => {
     const frame = runtimeEventTimeline.frames[index];
     if (!frame) return;
+    const token = ++snapshotNavigationSequenceRef.current;
+    traceRuntimeHistory("seek.selected", {
+      token, index, frameId: frame.id, kind: frame.kind, sequence: frame.sequence ?? null,
+      state: frame.state || null, transition: frame.transition || null,
+      activeStates: frame.activeStates || [], activeTabId,
+      autofocus: Boolean(options.preserveAutofocus ? liveOptionsRef.current.followCamera : true),
+      focusTarget: Object.hasOwn(options, "focusTarget") ? options.focusTarget : liveOptionsRef.current.parallelFocus || null,
+    });
+    // Explicit double-click still enables Autofocus. Ordinary timeline
+    // movement preserves the user's global setting, including when OFF.
+    if (!options.preserveAutofocus) resumeLiveAutofocus();
     setRuntimeManualSkillSelection(false);
-    setLiveExecution((current) => (current ? { ...current, watching: false } : current));
+    setLiveExecution((current) => (current ? {
+      ...current, watching: false, followCamera: liveOptionsRef.current.followCamera,
+    } : current));
     seekRuntimeEvent(index);
-    liveOptionsRef.current = { ...liveOptionsRef.current, followCamera: true };
+    setRuntimeHistoryOverviewKey(options.focusTarget?.parallelKey && !options.focusTarget?.laneId
+      ? options.focusTarget.parallelKey : null);
     snapshotOpenAttemptRef.current = null;
-    setSnapshotNavigation((previous) => ({
+    setRuntimeHistoricalFocusTarget(null);
+    pendingHistoricalFocusNodeIdsRef.current = [];
+    setSnapshotNavigation({
       index,
       frameId: frame.id,
-      token: (previous?.token || 0) + 1,
-    }));
-  }, [runtimeEventTimeline.frames, seekRuntimeEvent]);
+      token,
+      // The selected lane can differ from the event's emitting lane.
+      focusTarget: Object.hasOwn(options, "focusTarget")
+        ? options.focusTarget : liveOptionsRef.current.parallelFocus || null,
+    });
+  }, [runtimeEventTimeline.frames, seekRuntimeEvent, resumeLiveAutofocus, activeTabId]);
 
   useEffect(() => {
     if (!snapshotNavigation) return;
+    if (liveOptionsRef.current.followCamera === false) {
+      traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "autofocus-disabled" });
+      return;
+    }
     const frame = runtimeEventTimeline.frames[snapshotNavigation.index];
     if (!frame || frame.id !== snapshotNavigation.frameId || !liveRunRef.current?.workflow) {
+      traceRuntimeHistory("seek.cancelled", { token: snapshotNavigation.token,
+        reason: !frame ? "frame-missing" : frame.id !== snapshotNavigation.frameId ? "frame-replaced" : "run-workflow-missing" });
       setSnapshotNavigation(null);
       return;
     }
@@ -1884,31 +2003,167 @@ function AppContent() {
     const available = [
       ...new Map([...(run.tabsSnapshot || []), ...tabs].map((tab) => [tab.id, tab])).values(),
     ];
-    const owner = resolveRuntimeSnapshotLocation(run.workflow, available, frame);
+    const owner = resolveRuntimeSnapshotLocation(run.workflow, available, frame, snapshotNavigation.focusTarget);
+    traceRuntimeHistory("seek.owner", {
+      token: snapshotNavigation.token, frameId: frame.id, activeTabId,
+      owner: owner || null,
+      tabs: available.map((tab) => ({ id: tab.id, parentTabId: tab.parentTabId || null,
+        sourcePath: tab.sourcePath || null, filePath: tab.filePath || null,
+        diskSource: tab.diskSource || null, nodeCount: tab.nodes?.length ?? 0 })),
+    });
     if (owner?.openWrapper) {
       const wrapper = owner.openWrapper;
+      // Opening a child switches the editor tab before React has necessarily
+      // published its document projection. Do not interpret that transient
+      // unresolved context as an instruction to return to the parent.
+      if (stateMachineLoading) {
+        traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "submachine-load-in-progress", activeTabId });
+        return;
+      }
       if (activeTabId !== wrapper.parentTabId) {
+        const activeChild = tabs.find((tab) => tab.id === activeTabId);
+        const wrapperParent = tabs.find((tab) => tab.id === wrapper.parentTabId);
+        const alreadyAtRequestedChild = activeChild && wrapperParent &&
+          inspectedSubMachineSourceMatches(wrapper.src, wrapperParent, activeChild);
+        if (alreadyAtRequestedChild) {
+          // The requested child is open, but compileContexts still rejects its
+          // invocation. Never bounce parent -> child -> parent indefinitely,
+          // and never assign a guessed skill to a source-incompatible tab.
+          traceRuntimeHistory("seek.child-context-unavailable", {
+            token: snapshotNavigation.token, tabId: activeTabId, parentTabId: wrapper.parentTabId,
+            src: wrapper.src, savedFingerprintPresent: Boolean(activeChild.savedFingerprint),
+            currentFingerprintPresent: Boolean(activeChild.fingerprint),
+          });
+          snapshotOpenAttemptRef.current = null;
+          setSnapshotNavigation(null);
+          notify({
+            id: "runtime-history-submachine-context",
+            tone: "warning",
+            title: "Historical sub-state machine could not be resolved",
+            message: "The child tab opened, but its runtime state identity could not be verified. The selected timeline event is preserved; see Bonsai history diagnostics.",
+          });
+          return;
+        }
+        traceRuntimeHistory("seek.switch-to-parent", { token: snapshotNavigation.token,
+          from: activeTabId, to: wrapper.parentTabId, wrapper });
         switchTab(wrapper.parentTabId);
         return;
       }
-      if (stateMachineLoading) return;
-      const attempt = `${snapshotNavigation.token}:${wrapper.parentTabId}:${wrapper.suffix}`;
-      if (snapshotOpenAttemptRef.current === attempt) return;
+      const attempt = `${snapshotNavigation.token}:${wrapper.parentTabId}:${wrapper.suffix}:${snapshotNavigation.openRetry || 0}`;
+      if (snapshotOpenAttemptRef.current === attempt) {
+        traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "open-already-in-progress", attempt });
+        return;
+      }
       snapshotOpenAttemptRef.current = attempt;
-      void handleOpenSubMachine(wrapper.src, wrapper.identity, { runtimeNavigation: true });
+      traceRuntimeHistory("seek.open-requested", { token: snapshotNavigation.token, attempt, wrapper });
+      void Promise.resolve(handleOpenSubMachine(wrapper.src, wrapper.identity, {
+        runtimeNavigation: true,
+        isNavigationCurrent: () => snapshotOpenAttemptRef.current === attempt &&
+          liveOptionsRef.current.followCamera !== false,
+      }))
+        .then((opened) => {
+          traceRuntimeHistory("seek.open-result", { token: snapshotNavigation.token, attempt, opened: Boolean(opened),
+            stillCurrent: snapshotOpenAttemptRef.current === attempt });
+          if (opened || snapshotOpenAttemptRef.current !== attempt) return;
+          snapshotOpenAttemptRef.current = null;
+          if ((snapshotNavigation.openRetry || 0) < 1) {
+            setSnapshotNavigation((current) => current?.token === snapshotNavigation.token
+              ? { ...current, openRetry: (current.openRetry || 0) + 1 } : current);
+          } else {
+            // The underlying open call has already issued a warning. Keep the
+            // selected history event, but release the temporary focus/culling.
+            setSnapshotNavigation((current) => current?.token === snapshotNavigation.token ? null : current);
+          }
+        })
+        .catch((reason) => {
+          traceRuntimeHistory("seek.open-error", { token: snapshotNavigation.token, attempt,
+            message: String(reason?.message || reason) });
+          if (snapshotOpenAttemptRef.current === attempt) {
+            snapshotOpenAttemptRef.current = null;
+            setSnapshotNavigation((current) => current?.token === snapshotNavigation.token ? null : current);
+          }
+          console.warn("Historical sub-SM opening failed:", reason);
+        });
       return;
     }
     if (owner?.tabId && activeTabId !== owner.tabId) {
+      traceRuntimeHistory("seek.switch-to-owner", { token: snapshotNavigation.token, from: activeTabId, to: owner.tabId });
       switchTab(owner.tabId);
       return;
     }
-    // A newly opened child must finish hydration and have a measured canvas
-    // before the requested camera move. Otherwise a tab switch can consume the
-    // one-shot focus request while React Flow still renders the previous tab.
-    if (stateMachineLoading) return;
-    if (isCanvasPlacementReady && !isCanvasPlacementReady(getActiveDocumentIdentity?.())) return;
+    const focusIds = historicalSnapshotCameraNodeIds(
+      owner, frame, snapshotNavigation.focusTarget,
+      (state) => resolveRuntimeSnapshotLocation(run.workflow, available, { state }),
+    );
+    pendingHistoricalFocusNodeIdsRef.current = focusIds;
+    if (!owner?.tabId || !focusIds.length) {
+      traceRuntimeHistory("seek.unresolved-target", {
+        token: snapshotNavigation.token, frameId: frame.id, owner: owner || null,
+        focusIds, activeTabId, activeStates: frame.activeStates || [],
+      });
+    }
+    // Historical focus must reveal the actual target(s) inside the owning
+    // document. A transition inside one sub-SM may have two endpoints.
+    // These expansions are display-only and do not modify the saved SCXML.
+    if (focusIds.length && owner.tabId === activeTabId) {
+      const document = tabs.find((tab) => tab.id === activeTabId);
+      const byId = new Map((document?.nodes || []).map((node) => [node.id, node]));
+      const toReveal = new Set();
+      for (const id of focusIds) {
+        let node = byId.get(id);
+        const visited = new Set();
+        while (node && !visited.has(node.id)) {
+          visited.add(node.id);
+          // Explicit historical Autofocus always reveals the selected skill,
+          // independently of automatic expansion preferences during Live.
+          if (node.data?.isCollapsed && ["compound", "parallel"].includes(node.type)) {
+            toReveal.add(node.id);
+          }
+          node = byId.get(node.parentId);
+        }
+      }
+      const expanded = runtimeExpandedContainers[activeTabId] || EMPTY_RUNTIME_CONTAINERS;
+      const missing = [...toReveal].filter((id) => !expanded.includes(id));
+      if (missing.length) {
+        traceRuntimeHistory("seek.expand-containers", { token: snapshotNavigation.token, tabId: activeTabId, ids: missing });
+        setRuntimeExpandedContainers((previous) => ({
+          ...previous,
+          [activeTabId]: [...new Set([...(previous[activeTabId] || []), ...missing])],
+        }));
+        return; // Wait for the expanded React Flow graph to render.
+      }
+    }
+    // Opening a tab is not sufficient: its viewport may still be placing the
+    // new document or its target nodes may still be hidden / unmounted.
+    if (stateMachineLoading) {
+      traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "state-machine-loading", activeTabId });
+      return;
+    }
+    const identity = getActiveDocumentIdentity?.();
+    if (isCanvasPlacementReady && !isCanvasPlacementReady(identity)) {
+      traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "canvas-placement",
+        activeTabId, identity: identity ? { id: identity.id,
+          activationGeneration: identity.activationGeneration, documentGeneration: identity.documentGeneration } : null });
+      return;
+    }
+    if (focusIds.length && !historicalCameraNodesVisible(focusIds, playbackVisibleNodes)) {
+      traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "target-not-visible", activeTabId,
+        targets: focusIds.map((id) => { const node = playbackVisibleNodes.find((entry) => entry.id === id);
+          return { id, exists: Boolean(node), hidden: node?.hidden ?? null }; }) });
+      return;
+    }
+    if (focusIds.length && !historicalCameraNodesMeasured(focusIds, flowStore.getState().nodeLookup)) {
+      const lookup = flowStore.getState().nodeLookup;
+      traceRuntimeHistory("seek.wait", { token: snapshotNavigation.token, reason: "target-unmeasured", activeTabId,
+        targets: focusIds.map((id) => ({ id, measured: lookup?.get(id)?.measured || null })) });
+      return;
+    }
+    traceRuntimeHistory("seek.focus-requested", { token: snapshotNavigation.token,
+      frameId: frame.id, activeTabId, owner: owner || null, focusIds });
+    pendingHistoricalFocusNodeIdsRef.current = [];
     setSnapshotNavigation(null);
     snapshotOpenAttemptRef.current = null;
+    setRuntimeHistoricalFocusTarget(focusIds.length ? { tabId: activeTabId, nodeIds: focusIds } : null);
     setRuntimeFocusRequest((request) => request + 1);
   }, [
     snapshotNavigation,
@@ -1921,6 +2176,10 @@ function AppContent() {
     canvasReadyIdentity,
     getActiveDocumentIdentity,
     isCanvasPlacementReady,
+    runtimeExpandedContainers,
+    playbackVisibleNodes,
+    flowStore,
+    historicalNodeMeasurementRevision,
   ]);
 
   const {
@@ -2238,7 +2497,9 @@ function AppContent() {
   }, [semanticNodes, manualSlots, semanticSlotNodes, runtimeSlotContext, runtimeChildSlotSuffixes]);
 
   const canvasRuntimeNodes = useMemo(() => {
-    if (runtimeLog || (!selectedRuntimeFrame && !runtimeEventTimeline.watching)) return liveVisibleNodes;
+    // Parameter and slot-value decorations belong to the same Run session as
+    // active-skill/edge highlighting. A closed Run displays the editor graph.
+    if (!runPresentationEnabled || runtimeLog || !selectedRuntimeFrame) return liveVisibleNodes;
     const slots = {};
     const configuredByPath = new Map(runtimeConfiguredSlots.map((slot) => [slot.displayPath, slot]));
     for (const node of liveVisibleNodes) {
@@ -2271,6 +2532,7 @@ function AppContent() {
     }
     return decorateLiveRuntimeNodes(liveVisibleNodes, { ...(selectedRuntimeFrame || {}), slots }, runtimeParameterNodeIds);
   }, [
+    runPresentationEnabled,
     runtimeLog,
     liveVisibleNodes,
     selectedRuntimeFrame,
@@ -2358,15 +2620,27 @@ function AppContent() {
   // Keep callback identities stable so unrelated editor renders do not force
   // the (potentially expensive) Run Assignments history to rerender.
   const handleRuntimeSeek = useCallback((index) => {
-    suspendLiveAutofocus();
+    // Seeking is navigation, not manual camera movement. Keep Autofocus ON
+    // and resolve the historical snapshot's document before refocusing.
+    traceRuntimeHistory("seek.timeline-request", { index, autofocus: Boolean(liveOptionsRef.current.followCamera),
+      frameId: runtimeEventTimeline.frames[index]?.id || null });
+    if (liveOptionsRef.current.followCamera) {
+      focusRuntimeSnapshot(index, { preserveAutofocus: true });
+      return;
+    }
     setSnapshotNavigation(null);
     snapshotOpenAttemptRef.current = null;
+    setRuntimeHistoricalFocusTarget(null);
     setRuntimeManualSkillSelection(false);
+    setRuntimeHistoryOverviewKey(null);
     seekRuntimeEvent(index);
-  }, [seekRuntimeEvent, suspendLiveAutofocus]);
+  }, [seekRuntimeEvent, focusRuntimeSnapshot, runtimeEventTimeline.frames]);
   const handleRuntimeGoLive = useCallback(() => {
+    traceRuntimeHistory("seek.cancelled", { reason: "return-to-live" });
+    setRuntimeHistoryOverviewKey(null);
     setSnapshotNavigation(null);
     snapshotOpenAttemptRef.current = null;
+    setRuntimeHistoricalFocusTarget(null);
     resumeLiveAutofocus();
     goLiveRuntimeEvent();
   }, [goLiveRuntimeEvent, resumeLiveAutofocus]);
@@ -2612,14 +2886,25 @@ function AppContent() {
   // presentation-only projection. Publish its selected flag to React Flow so
   // Delete acts on the selected group and opens the member-selection dialog.
   const selectedCanvasTransitionEdges = useMemo(() => {
-    if (!selectedTransitionGroupRequest) return liveVisibleEdges;
+    const selectedSemanticIds = new Set(edges.filter((edge) =>
+      edge.selected && !isBoundaryTransitionFragment(edge) &&
+      !edge.data?.editorVisualProjection,
+    ).map((edge) => edge.id));
+    if (!selectedSemanticIds.size && !selectedTransitionGroupRequest) return liveVisibleEdges;
     return liveVisibleEdges.map((edge) => {
-      if (!edge.data?.editorGroupedTransition) return edge;
+      // A Wait -> Compound-border fragment is visually selectable but not an
+      // independent transition. Mirror its canonical owner's selection so
+      // Delete works on the fragment the user actually clicked.
+      if (isBoundaryTransitionFragment(edge) && edge.data?.boundarySemanticEdgeId) {
+        const selected = selectedSemanticIds.has(edge.data.boundarySemanticEdgeId);
+        return edge.selected === selected ? edge : { ...edge, selected };
+      }
+      if (!edge.data?.editorGroupedTransition || !selectedTransitionGroupRequest) return edge;
       const selected = edge.data.editorGroupContextId === selectedTransitionGroupRequest.contextId &&
         edge.data.editorGroupTargetId === selectedTransitionGroupRequest.targetId;
       return edge.selected === selected ? edge : { ...edge, selected };
     });
-  }, [liveVisibleEdges, selectedTransitionGroupRequest]);
+  }, [liveVisibleEdges, selectedTransitionGroupRequest, edges]);
 
   const handleTransitionGroupInspect = useCallback((member, focusSection = null) => {
     const edge = edges.find((candidate) => candidate.id === member.edgeId);
@@ -2819,6 +3104,7 @@ function AppContent() {
               documentKey={`${activeTabId}:${activeWorkflowTab?.documentGeneration ?? 0}`}
               canvasPlacement={canvasPlacement}
               canvasPlacementReady={canvasReadyIdentity === canvasPlacement.identity}
+              historicalFocusPending={Boolean(snapshotNavigation)}
               getActiveDocumentIdentity={getActiveDocumentIdentity}
               beginCanvasPlacement={beginCanvasPlacement}
               completeCanvasPlacement={completeCanvasPlacement}
@@ -3013,11 +3299,30 @@ function AppContent() {
         runtimeCommander={{
           isOpen: isRuntimeCommanderOpen,
           onClose: () => {
-            setIsRuntimeCommanderOpen(false);
+            // Closing Run ends this visualization session immediately, even
+            // before the engine acknowledges Stop. Do not let a saved history
+            // frame or a late event restore execution highlights.
+            liveRunRef.current = null;
+            setRunHighlightEnabled(false);
+            clearTimeout(runtimeTransitionTimerRef.current);
+            handleRuntimeReset();
+            setRuntimeExpandedContainers({});
+            setRuntimeHistoryOverviewKey(null);
             setRuntimeAssignmentsOpen(false);
+            setIsRuntimeCommanderOpen(false);
           },
-          onRuntimeStarted: showRuntimeAssignments,
+          onRuntimeStarted: () => {
+            setRunHighlightEnabled(true);
+            showRuntimeAssignments();
+          },
+          // A terminal *confirmation*, never the Stop button click, ends Live.
+          onRuntimeStopRequested: () => {
+            setRunHighlightEnabled(false);
+            setRecentRuntimeTransition(null);
+            clearTimeout(runtimeTransitionTimerRef.current);
+          },
           onRuntimeControlState: updateLiveRuntimeControl,
+          onStopError: (message) => notify({ tone: "danger", title: "Run stop", message }),
           replayActive: modeAvailability.replayActive,
           onBeforeRuntimeStart: () => runtimeMemoryRef.current.prepareStart(),
           workflowTab: activeWorkflowTab,
@@ -3039,7 +3344,8 @@ function AppContent() {
           focusCameraRequest: runtimeFocusRequest,
           unresolvedStates,
           runtimeParallelViews,
-          runtimeExitedParallelKeys,
+          runtimeLaneTimelineIndices,
+                runtimeExitedParallelKeys,
           onRequestRuntimeFocus: requestRuntimeCameraFocus,
           focusSuspensionRequest: runtimeFocusSuspensionRequest,
           focusResumeRequest: runtimeFocusResumeRequest,

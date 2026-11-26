@@ -20,6 +20,7 @@ import {
 import { boundaryTransitionKeys, buildBoundaryHelperIndex } from "../../utils/transitionBoundaryHighlight.js";
 import { traceResizeSnapshot } from "../../utils/resizeDiagnostics.js";
 import { logEditorReactCommit } from "../../utils/editorPerf.js";
+import { isSlotDebugEnabled, slotDebug } from "../../utils/slotDebug.js";
 import {
   beginDragTrace,
   endDragTrace,
@@ -148,6 +149,7 @@ export default function EditorCanvas({
   documentKey,
   canvasPlacement,
   canvasPlacementReady,
+  historicalFocusPending = false,
   getActiveDocumentIdentity,
   beginCanvasPlacement,
   completeCanvasPlacement,
@@ -230,6 +232,36 @@ export default function EditorCanvas({
   }, []);
   // Read-only: tell the resize trace what React Flow actually receives.
   useEffect(() => traceResizeSnapshot("ReactFlow:visibleNodes", visibleNodes), [visibleNodes]);
+
+  // Verify actual React Flow DOM edges after the display projection.
+  // An edge can survive Save and reach React Flow but fail to mount if a
+  // source or target handle is missing.
+  const lastSlotDomTraceRef = useRef(null);
+  useEffect(() => {
+    if (!isSlotDebugEnabled()) return undefined;
+    const expected = visibleEdges.filter((edge) => edge?.data?.edgeKind === "slot");
+    const key = JSON.stringify({ documentKey, mode: activeMode, showSlotEdges,
+      expected: expected.map((edge) => edge.id) });
+    if (lastSlotDomTraceRef.current === key) return undefined;
+    lastSlotDomTraceRef.current = key;
+    const timer = setTimeout(() => {
+      if (!isSlotDebugEnabled()) return;
+      const elements = [...document.querySelectorAll(".react-flow__edge")];
+      const ids = new Set(elements.map((element) => element.getAttribute("data-id")).filter(Boolean));
+      slotDebug("canvas.dom-slot-edges", {
+        documentKey, mode: activeMode, showSlotEdges,
+        expectedCount: expected.length,
+        domEdgeCount: elements.length,
+        verifiedByDataId: ids.size > 0,
+        found: expected.slice(0, 35).filter((edge) => ids.has(edge.id)).map((edge) => edge.id),
+        missing: ids.size > 0 ? expected.slice(0, 35).filter((edge) => !ids.has(edge.id)).map((edge) => ({
+          id: edge.id, source: edge.source, sourceHandle: edge.sourceHandle,
+          target: edge.target, targetHandle: edge.targetHandle,
+        })) : [],
+      });
+    }, 70);
+    return () => clearTimeout(timer);
+  }, [documentKey, activeMode, showSlotEdges, visibleEdges]);
 
   // Canvas hover must not travel through App state. A React-state hover used
   // to rebuild the display graph and rerender unrelated panels every time the
@@ -825,7 +857,9 @@ export default function EditorCanvas({
               // An unknown camera needs every visible node measured,
               // including nodes outside the provisional viewport. Resume
               // ordinary large-graph culling after that one initial fit.
-              onlyRenderVisibleElements={useViewportCulling && (!canvasPlacement.fitOptions || canvasPlacementReady)}
+              // Temporarily measure offscreen nodes when historical focus is
+              // waiting for an opened sub-SM; restore culling after the fit.
+              onlyRenderVisibleElements={!historicalFocusPending && useViewportCulling && (!canvasPlacement.fitOptions || canvasPlacementReady)}
               onNodesChange={handleFlowNodesChange}
               onBeforeDelete={onBeforeDelete}
               onEdgesChange={handleVisibleEdgesChange}

@@ -3,6 +3,7 @@ import { applyEdgeChanges, applyNodeChanges } from "@xyflow/react";
 import { followParallelResizeGesture, reconcileMeasuredParallelLanes } from "../../utils/containerState.js";
 import { isLiveGeometryBatch, collectLiveGeometry } from "../../utils/dragPositionBatch.js";
 import { traceResizeNodeChanges, traceResizeNodeMutation } from "../../utils/resizeDiagnostics.js";
+import { traceSlotGraphMutation } from "../../utils/slotDebug.js";
 
 // Keep the sole document transaction primitive next to the document state
 // it updates. There is no second caller that warrants a standalone utility.
@@ -33,6 +34,7 @@ export function useEditorGraphState() {
     if (value === current[field]) return;
     if (field === "nodes") traceResizeNodeMutation("document:setNodes", current.nodes, value);
     const next = { ...current, [field]: value };
+    traceSlotGraphMutation(`setField:${field}`, current, next);
     // Publish edits before React paints them so async document actions
     // cannot approve a stale checkpoint from the previous render.
     documentRef.current = next;
@@ -45,6 +47,7 @@ export function useEditorGraphState() {
     const next = applyGraphTransaction(documentRef.current, updater);
     if (next === documentRef.current) return;
     traceResizeNodeMutation("document:updateGraph", documentRef.current.nodes, next.nodes);
+    traceSlotGraphMutation("updateGraph", documentRef.current, next);
     documentRef.current = next;
     setDocument(next);
   }, []);
@@ -159,6 +162,7 @@ export function useEditorGraphState() {
       globalDataModel: nextDocument.globalDataModel || createStatePrefixDeclaration(),
       inheritedGlobalDataModel: nextDocument.inheritedGlobalDataModel || [],
     };
+    traceSlotGraphMutation("replaceDocument", documentRef.current, next);
     documentRef.current = next;
     setDocument(next);
   }, []);

@@ -424,13 +424,19 @@ fn parse_editor_metadata(state: &XmlNode) -> EditorMetadataDto {
         .find(|position| position.clone_type.is_none())
         .or_else(|| positions.first());
 
+    let size = metadata.first_direct_child("size");
+    let dimension = |attribute: &str| size
+        .and_then(|node| node.attr(attribute))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0);
+
     EditorMetadataDto {
         x: primary.map(|position| position.x).unwrap_or_default(),
         y: primary.map(|position| position.y).unwrap_or_default(),
         positions,
         edge_targets,
-        width: None,
-        height: None,
+        width: dimension("width"),
+        height: dimension("height"),
         collapsed: false,
         reference_of: None,
         reference_id: None,

@@ -1,5 +1,6 @@
 import { isBoundaryTransitionFragment, projectContainerTransitionGroups } from "../../utils/transitionVisualOwnership.js";
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { isSlotDebugEnabled, slotDebug } from "../../utils/slotDebug.js";
 import { MarkerType } from "@xyflow/react";
 import {
   getSlotConnectionColor,
@@ -1812,6 +1813,41 @@ export function useEditorDisplay({
   ]);
 
   const nodeFocusMode = Boolean(hasHoverFocus);
+
+  // Post-commit presentation check: distinguish missing semantic/derived slot
+  // edges from edges that still exist but are absent from the React Flow input.
+  // In particular, Save can succeed and the slot-graph rebuild can be correct
+  // while an active mode, collapsed container or a later projection hides it.
+  const lastSlotProjectionTraceRef = useRef(null);
+  useEffect(() => {
+    if (!isSlotDebugEnabled()) return;
+    const rendered = visibleEdges.filter((edge) => edge?.data?.edgeKind === "slot");
+    const slotCanvasNodes = visibleNodes.filter((node) => node?.type === "slot");
+    const key = JSON.stringify({
+      source: slotEdges.map((edge) => edge.id),
+      rendered: rendered.map((edge) => edge.id),
+      mode: activeMode,
+      showSlotEdges,
+      nodes: slotCanvasNodes.map((node) => node.id),
+    });
+    if (lastSlotProjectionTraceRef.current === key) return;
+    lastSlotProjectionTraceRef.current = key;
+    slotDebug("canvas.slot-projection", {
+      mode: activeMode, showSlotEdges,
+      sourceEdgeCount: slotEdges.length,
+      renderedEdgeCount: rendered.length,
+      visibleSlotNodeCount: slotCanvasNodes.length,
+      missingFromCanvas: slotEdges.filter((edge) => !rendered.some((item) => item.id === edge.id)).slice(0, 35).map((edge) => ({
+        id: edge.id, source: edge.source, target: edge.target,
+        path: edge.data?.path, access: edge.data?.access,
+      })),
+      displayedEdges: rendered.slice(0, 35).map((edge) => ({
+        id: edge.id, source: edge.source, target: edge.target,
+        hidden: Boolean(edge.hidden),
+        opacity: edge.style?.opacity,
+      })),
+    });
+  }, [activeMode, showSlotEdges, slotEdges, visibleNodes, visibleEdges]);
 
   return {
     visibleNodes,

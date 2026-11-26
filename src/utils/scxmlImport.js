@@ -465,6 +465,16 @@ const parseEditorPositions = (stateElem) => {
     .filter((position) => Number.isFinite(position.x) && Number.isFinite(position.y));
 };
 
+const parseEditorSize = (stateElem) => {
+  const metadata = Array.from(stateElem?.children || []).find((child) => child.localName === "metadata");
+  const size = Array.from(metadata?.children || []).find((child) => child.localName === "size");
+  const dimension = (attribute) => {
+    const value = Number(size?.getAttribute?.(attribute));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  };
+  return { width: dimension("width"), height: dimension("height") };
+};
+
 const parseEditorEdgeTargets = (scxmlElem) => {
   const routes = [];
 
@@ -1005,8 +1015,10 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
     const branchNames = branchElements.map((branch) => branch.getAttribute("id"));
     const headerHeight = 40;
     const laneHeight = 180;
-    const containerWidth = Math.max(420, 240 + branchElements.length * 20);
-    const containerHeight = headerHeight + Math.max(1, branchElements.length) * laneHeight + 10;
+    const savedSize = parseEditorSize(parallelElem);
+    const containerWidth = savedSize.width ?? Math.max(420, 240 + branchElements.length * 20);
+    const containerHeight = savedSize.height ?? headerHeight + Math.max(1, branchElements.length) * laneHeight + 10;
+    const restoredLaneHeight = Math.max(laneHeight, (containerHeight - headerHeight - 10) / Math.max(1, branchElements.length));
     const editorPositions = parseEditorPositions(parallelElem);
     const primaryEditorPosition =
       editorPositions.find((editorPosition) => !editorPosition.cloneType) || editorPositions[0];
@@ -1069,7 +1081,7 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
 
       newNodes.push({
         id: laneNodeId,
-        position: { x: 0, y: headerHeight + laneIdx * laneHeight },
+        position: { x: 0, y: headerHeight + laneIdx * restoredLaneHeight },
         parentId: parallelNodeId,
         // Lanes resize with their parallel, rather than constraining it.
         type: "parallelLane",
@@ -1077,7 +1089,7 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
         selectable: true,
         style: {
           width: containerWidth,
-          height: laneHeight,
+          height: restoredLaneHeight,
           borderBottom: laneIdx < branchElements.length - 1 ? "1.5px solid #0284c7" : "none",
         },
         data: {
@@ -1130,9 +1142,10 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
           importedLane.data.initialChildId = stateNodeId;
         }
         registerDirectTransitions(branchElem, stateNodeId, branchId);
+        const savedBranchPosition = parseEditorPositions(branchElem).find((item) => !item.cloneType) || parseEditorPositions(branchElem)[0];
         newNodes.push({
           id: stateNodeId,
-          position: { x: 24, y: 35 },
+          position: savedBranchPosition ? { x: savedBranchPosition.x, y: savedBranchPosition.y } : { x: 24, y: 35 },
           parentId: laneNodeId,
           extent: "parent",
           type: stateSrc ? "submachine" : "custom",
@@ -1160,14 +1173,17 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
 
     const fullSkillName = stateElem.getAttribute("id") || "State";
     const childStates = getDirectStateChildren(stateElem);
+    const savedPosition = parseEditorPositions(stateElem).find((item) => !item.cloneType) || parseEditorPositions(stateElem)[0];
+    const restoredPosition = savedPosition ? { x: savedPosition.x, y: savedPosition.y } : position;
 
     if (childStates.length > 0) {
       const compoundNodeId = getNodeId();
       const compoundInitial = stateElem.getAttribute("initial") || "";
       const headerHeight = 45;
       const childGap = 24;
-      const containerWidth = Math.max(320, 80 + childStates.length * 240);
-      const containerHeight = 250;
+      const savedSize = parseEditorSize(stateElem);
+      const containerWidth = savedSize.width ?? Math.max(320, 80 + childStates.length * 240);
+      const containerHeight = savedSize.height ?? 250;
       const parentEvents = Array.from(stateElem.children)
         .filter((child) => child.localName === "transition")
         .map((transitionElement) => {
@@ -1183,7 +1199,7 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
 
       newNodes.push({
         id: compoundNodeId,
-        position,
+        position: restoredPosition,
         parentId,
         extent: "parent",
         expandParent: true,
@@ -1235,7 +1251,7 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
     registerDirectTransitions(stateElem, stateNodeId, fullSkillName);
     newNodes.push({
       id: stateNodeId,
-      position,
+      position: restoredPosition,
       parentId,
       extent: "parent",
       expandParent: true,
@@ -1299,8 +1315,9 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
         child.localName === "parallel" ? getParallelImportMetrics(child) : { width: 210, height: 80 },
       );
       const contentWidth = childFootprints.reduce((sum, footprint) => sum + footprint.width, 0);
-      const containerWidth = Math.max(260, 40 + contentWidth + childGap * Math.max(0, childStates.length - 1));
-      const containerHeight =
+      const savedSize = parseEditorSize(stateElem);
+      const containerWidth = savedSize.width ?? Math.max(260, 40 + contentWidth + childGap * Math.max(0, childStates.length - 1));
+      const containerHeight = savedSize.height ??
         headerHeight + 20 + Math.max(80, ...childFootprints.map((footprint) => footprint.height)) + 20;
 
       // 1. Parent-Level Transitions auslesen

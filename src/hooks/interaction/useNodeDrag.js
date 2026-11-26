@@ -4,6 +4,7 @@ import { rebuildBoundaryTransitions } from "../../utils/boundaryTransitions";
 import {
   pruneTransitionEdgesForDeletedStates,
   pruneIncomingTransitionsForReparent,
+  restoreIncomingTargetForReparent,
 } from "../../utils/transitionDeletion.js";
 import {
   createEditorNodeIndex,
@@ -538,6 +539,7 @@ export function useNodeDrag({
           const changedRoots = movedRoots.filter((candidate) =>
             candidate.parentId !== nextParentId).map((candidate) => candidate.id);
           if (changedRoots.length) {
+            nextEdges = restoreIncomingTargetForReparent(nextEdges, new Set(changedRoots));
             const pruned = pruneIncomingTransitionsForReparent(nextNodes, nextEdges, changedRoots);
             nextNodes = pruned.nodes;
             nextEdges = pruned.edges;
@@ -589,9 +591,10 @@ export function useNodeDrag({
             : null;
           const crossesLanes = Boolean(oldLane && newLane && oldLane.id !== newLane.id);
           const nextEdges = crossesLanes ? disconnectCrossLaneTransitions(currentEdges, draggedNode.id) : currentEdges;
+          const normalizedEdges = restoreIncomingTargetForReparent(nextEdges, draggedNode.id);
           const pruned = draggedNode.parentId !== (targetCompound?.id || null)
-            ? pruneIncomingTransitionsForReparent(next, nextEdges, [draggedNode.id])
-            : { nodes: next, edges: nextEdges, removedCount: 0 };
+            ? pruneIncomingTransitionsForReparent(next, normalizedEdges, [draggedNode.id])
+            : { nodes: next, edges: normalizedEdges, removedCount: 0 };
           if (pruned.removedCount) needsStructuralSync = true;
           const rebuilt = rebuildBoundaryTransitions(orderNodesParentsFirst(pruned.nodes), pruned.edges);
           return finishReparent(rebuilt.nodes, rebuilt.edges);
@@ -609,8 +612,6 @@ export function useNodeDrag({
           );
           return { nodes: growContainerForDraggedChild(unrestricted, draggedNode.id) };
         }
-
-        const targetParallel = targetLane ? graphIndex.byId.get(targetLane.parentId) : null;
 
         let nextNodes = currentNodes.filter((candidate) => candidate.id !== draggedNode.id);
 
@@ -663,60 +664,13 @@ export function useNodeDrag({
           nextEdges = disconnectCrossLaneTransitions(nextEdges, draggedNode.id);
         }
 
-        if (sourceLane && !crossesParallelLanes) {
-          // Outgoing lane exits are reconstructed below from logical
-          // boundary provenance. Only incoming transitions need an
-          // explicit visual target restore when the state leaves the
-          // Parallel; the generic boundary projector is source-side.
-          nextEdges = nextEdges.map((edge) => {
-            const logicalTarget = edge.data?.boundaryOriginalTarget || edge.data?.parallelOriginalTarget;
-            if (logicalTarget !== draggedNode.id) {
-              return edge;
-            }
-
-            const data = { ...(edge.data || {}) };
-            delete data.parallelOriginalTarget;
-            delete data.boundaryOriginalTarget;
-
-            return {
-              ...edge,
-              target: draggedNode.id,
-              targetHandle: null,
-              data,
-            };
-          });
-        }
-
-        if (targetLane && targetParallel && !crossesParallelLanes) {
-          // Source-side Parallel exits are rebuilt generically below.
-          // Incoming transitions still render against the Parallel
-          // boundary, while retaining the logical target state.
-          nextEdges = nextEdges.map((edge) => {
-            const targetsDraggedState =
-              edge.target === draggedNode.id ||
-              edge.data?.parallelOriginalTarget === draggedNode.id ||
-              edge.data?.boundaryOriginalTarget === draggedNode.id;
-            const logicalSourceId =
-              edge.data?.boundaryOriginalSource ||
-              edge.data?.compoundOriginalSource ||
-              edge.data?.parallelOriginalSource ||
-              edge.source;
-
-            if (!targetsDraggedState || logicalSourceId === draggedNode.id) {
-              return edge;
-            }
-
-            return {
-              ...edge,
-              target: targetParallel.id,
-              targetHandle: "target",
-              data: {
-                ...(edge.data || {}),
-                boundaryOriginalTarget: draggedNode.id,
-                parallelOriginalTarget: draggedNode.id,
-              },
-            };
-          });
+        if ((sourceLane || targetLane) && !crossesParallelLanes) {
+          // An incoming transition whose source is already in the destination
+          // lane must keep targeting the actual skill, not the Parallel's
+          // initial/entry handle. Incoming routes from OUTSIDE the new scope
+          // are removed by pruneIncomingTransitionsForReparent below.
+          // This also restores canonical targets from older boundary metadata.
+          nextEdges = restoreIncomingTargetForReparent(nextEdges, draggedNode.id);
         }
 
         // React Flow benötigt Parent-Nodes vor ihren Children. Rebuild

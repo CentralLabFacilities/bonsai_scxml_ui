@@ -81,6 +81,13 @@ const buildMetadataNode = (state) => {
     children.push(xmlNode("position", { x: editor.x || 0, y: editor.y || 0 }, [], "editor:position"));
   }
 
+  if (Number(editor.width) > 0 && Number(editor.height) > 0) {
+    children.push(xmlNode("size", {
+      width: editor.width,
+      height: editor.height,
+    }, [], "editor:size"));
+  }
+
   routes.forEach((route) => {
     children.push(
       xmlNode(

@@ -16,6 +16,7 @@ import {
   inspectWorkflowForEditorSource,
   projectWorkflowInspectionForEditor,
 } from "../../utils/workflowLoader";
+import { traceRuntimeHistory } from "../../utils/runtimeSnapshotNavigation.js";
 
 const IS_DESKTOP = isTauri();
 
@@ -151,6 +152,8 @@ export function useSubStateMachines({
   onExternalRevalidate,
 }) {
   const { notify } = useFeedback();
+  const activeTabIdRef = useRef(activeTabId);
+  useLayoutEffect(() => { activeTabIdRef.current = activeTabId; }, [activeTabId]);
   const mappingEpoch = useRef(0);
   const mappingKey = JSON.stringify(behaviorDirectories || []);
   useLayoutEffect(() => {
@@ -187,11 +190,25 @@ export function useSubStateMachines({
   };
 
   const handleOpenSubMachineImpl = async (srcPath, label, options = {}) => {
-    if (!srcPath) return;
+    if (!srcPath) {
+      if (options.runtimeNavigation) traceRuntimeHistory("open.rejected", { reason: "missing-src-path" });
+      return false;
+    }
 
     const originTab = getTabSnapshot(activeTabId);
-    if (!originTab) return false;
+    if (!originTab) {
+      if (options.runtimeNavigation) traceRuntimeHistory("open.rejected", { reason: "origin-tab-missing", activeTabId, srcPath });
+      return false;
+    }
     const epoch = mappingEpoch.current;
+    const historyOpen = (stage, details = {}) => {
+      if (options.runtimeNavigation) traceRuntimeHistory(stage, {
+        originTabId: originTab.id, srcPath, epoch, ...details,
+      });
+    };
+    historyOpen("open.begin", { originFilePath: originTab.filePath || null, label,
+      documentGeneration: originTab.documentGeneration,
+      fingerprintPresent: originTab.fingerprint != null });
 
     const fileName = srcPath.split(/[\\/]/).pop();
     const baseName = fileName.replace(/\.(xml|scxml)$/i, "");
@@ -201,7 +218,10 @@ export function useSubStateMachines({
 
     let tabId = `tab-sub-${baseName}`;
     try {
-      if (epoch !== mappingEpoch.current) return false;
+      if (epoch !== mappingEpoch.current) {
+        historyOpen("open.rejected", { reason: "behavior-mapping-changed-before-inspection" });
+        return false;
+      }
       // Inspect first so an already-open tab can be selected without
       // rebuilding its React Flow projection or refetching skill data.
       const inspection = await inspectWorkflowForEditorSource({
@@ -209,7 +229,12 @@ export function useSubStateMachines({
         directories: behaviorDirectories,
         currentFilePath: originTab.filePath || null,
       });
-      if (epoch !== mappingEpoch.current) return false;
+      historyOpen("open.inspected", { resolvedFilePath: inspection?.path || null,
+        hasContent: Boolean(inspection?.content), mappingCurrent: epoch === mappingEpoch.current });
+      if (epoch !== mappingEpoch.current) {
+        historyOpen("open.rejected", { reason: "behavior-mapping-changed-after-inspection" });
+        return false;
+      }
       const resolvedFilePath = inspection.path;
       if (resolvedFilePath) {
         tabId = `tab-sub-${resolvedFilePath}`;
@@ -221,10 +246,17 @@ export function useSubStateMachines({
           resolvedFileKey ? getWorkflowFileKey(tab.filePath) === resolvedFileKey : tab.id === tabId,
         );
       const existingTab = getExistingChild();
+      if (options.runtimeNavigation && (activeTabIdRef.current !== originTab.id || options.isNavigationCurrent?.() === false)) {
+        historyOpen("open.rejected", { reason: "origin-tab-or-history-request-changed", stage: "after-inspection",
+          currentTabId: activeTabIdRef.current, requestCurrent: options.isNavigationCurrent?.() });
+        return false;
+      }
       if (existingTab) {
+        historyOpen("open.use-existing-tab", { tabId: existingTab.id, parentTabId: existingTab.parentTabId || null,
+          sourcePath: existingTab.sourcePath || null });
         switchTab(existingTab.id);
         onExternalRevalidate?.();
-        return;
+        return true;
       }
 
       if (!inspection.content || !inspection.content.includes("<scxml")) {
@@ -236,6 +268,7 @@ export function useSubStateMachines({
         fetchSkillData,
         getNodeId,
       });
+      historyOpen("open.projected", { nodeCount: parsed?.nodes?.length ?? 0 });
 
       const currentTabPatch = (liveOriginSnapshot) => ({
         nodes: liveOriginSnapshot.nodes.map((node) => {
@@ -257,15 +290,26 @@ export function useSubStateMachines({
           normalizeSharedScxmlStateIdentity,
         ),
       );
-      if (epoch !== mappingEpoch.current) return false;
+      historyOpen("open.hydrated", { nodeCount: parsedNodes.length, mappingCurrent: epoch === mappingEpoch.current });
+      if (epoch !== mappingEpoch.current) {
+        historyOpen("open.rejected", { reason: "behavior-mapping-changed-during-hydration" });
+        return false;
+      }
 
       // Another load may have opened this child during hydration. Keep
       // its live graph and slot metadata instead of applying this load.
       const existingAfterHydration = getExistingChild();
+      if (options.runtimeNavigation && (activeTabIdRef.current !== originTab.id || options.isNavigationCurrent?.() === false)) {
+        historyOpen("open.rejected", { reason: "origin-tab-or-history-request-changed", stage: "after-hydration",
+          currentTabId: activeTabIdRef.current, requestCurrent: options.isNavigationCurrent?.() });
+        return false;
+      }
       if (existingAfterHydration) {
+        historyOpen("open.use-existing-tab", { tabId: existingAfterHydration.id,
+          parentTabId: existingAfterHydration.parentTabId || null, stage: "after-hydration" });
         switchTab(existingAfterHydration.id);
         onExternalRevalidate?.();
-        return;
+        return true;
       }
 
       const inheritedForChild = buildInheritedGlobalsForChild(
@@ -302,6 +346,13 @@ export function useSubStateMachines({
         globalDataModel: parsed.globalDataModel,
       };
 
+      if (options.runtimeNavigation && (activeTabIdRef.current !== originTab.id || options.isNavigationCurrent?.() === false)) {
+        historyOpen("open.rejected", { reason: "origin-tab-or-history-request-changed", stage: "before-open-tab",
+          currentTabId: activeTabIdRef.current, requestCurrent: options.isNavigationCurrent?.() });
+        return false;
+      }
+      historyOpen("open.tab-commit", { tabId: newTabObj.id, parentTabId: newTabObj.parentTabId,
+        expectedGeneration: originTab.documentGeneration });
       const opened = openTab(newTabObj, {
         originTabId: originTab.id,
         originGeneration: originTab.documentGeneration,
@@ -310,9 +361,18 @@ export function useSubStateMachines({
         // fingerprint guard against edits during the async file load.
         currentTabPatch: options.runtimeNavigation ? () => ({}) : currentTabPatch,
         expectedFingerprint: options.runtimeNavigation ? originTab.fingerprint : undefined,
+        // Keep a generic first fit as a fallback for a child whose active
+        // execution context cannot be resolved. The Run camera may then
+        // apply its own focused (lower) placement when the graph is ready.
         fit: true,
       });
       if (!opened) {
+        const currentOrigin = getTabSnapshot(originTab.id);
+        historyOpen("open.rejected", { reason: "workflow-tabs-openTab-returned-false",
+          currentTabId: activeTabIdRef.current,
+          originStillPresent: Boolean(currentOrigin),
+          generationUnchanged: currentOrigin?.documentGeneration === originTab.documentGeneration,
+          fingerprintUnchanged: originTab.fingerprint == null || currentOrigin?.fingerprint === originTab.fingerprint });
         notify({
           id: "submachine-open",
           tone: "warning",
@@ -321,9 +381,12 @@ export function useSubStateMachines({
         });
         return false;
       }
+      historyOpen("open.success", { tabId: newTabObj.id });
       checkSlotConnection(parsedNodes, parsed.manualSlots || [], parsed.editorSlotNodes || []);
       notifyFileValidationErrors(notify, fileName, fileValidationProblems);
+      return true;
     } catch (err) {
+      historyOpen("open.error", { message: String(err?.message || err) });
       console.error("Sub-Machine loading error:", err);
       notify({
         id: "submachine-open",
@@ -331,7 +394,10 @@ export function useSubStateMachines({
         title: "Could not open sub-state machine",
         message: `${String(err?.message || err || "Unknown error.")} Source: ${srcPath}`,
       });
+      return false;
     } finally {
+      historyOpen("open.complete", { activeTabId: activeTabIdRef.current,
+        mappingCurrent: epoch === mappingEpoch.current });
       onStateMachineLoadEnd?.();
     }
   };

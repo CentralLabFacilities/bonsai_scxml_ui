@@ -13,6 +13,7 @@ import { ensureSharedEditorInstanceIds, normalizeSharedScxmlStateIdentity } from
 import { isEditorShortcutBlocked } from "../interaction/useGlobalEditorShortcuts.js";
 import { useFeedback } from "../../components/ui/index.js";
 import { attachFileProblemsToNodes, notifyFileValidationErrors, validateFileLocalScxml } from "../../utils/fileLocalScxmlValidation.js";
+import { slotDebug, isSlotDebugEnabled, summarizeSlotGraphState, summarizeSavedSlotXml } from "../../utils/slotDebug.js";
 
 const checkpoint = (snapshot) =>
   snapshot
@@ -88,7 +89,14 @@ export function useWorkflowDocument({
       const snapshot = getTabSnapshot(tabId);
       if (!snapshot) return Promise.resolve(null);
       const operationKey = `${snapshot.id}:${snapshot.documentGeneration}`;
-      if (savesRef.current.has(operationKey)) return savesRef.current.get(operationKey);
+      const saveId = `${operationKey}:${Date.now()}`;
+      if (isSlotDebugEnabled()) slotDebug("save.request", { saveId, tabId: snapshot.id,
+        generation: snapshot.documentGeneration, fingerprint: snapshot.fingerprint,
+        filePath: snapshot.filePath, captured: summarizeSlotGraphState(snapshot) });
+      if (savesRef.current.has(operationKey)) {
+        slotDebug("save.deduplicated", { saveId, operationKey });
+        return savesRef.current.get(operationKey);
+      }
 
       clearOperationNotice("save", snapshot);
       setSaveStatus("saving");
@@ -100,6 +108,10 @@ export function useWorkflowDocument({
           try {
             if (!isDesktop) throw new Error("Saving SCXML requires the Rust/Tauri desktop backend.");
             const xml = await serializeEditorGraphWithRust(snapshot);
+            if (isSlotDebugEnabled()) slotDebug("save.serialized", {
+              saveId, serializedFrom: summarizeSlotGraphState(snapshot), xml: summarizeSavedSlotXml(xml),
+              latestLive: summarizeSlotGraphState(getTabSnapshot(snapshot.id)),
+            });
             if (getTabSnapshot(snapshot.id)?.documentGeneration !== snapshot.documentGeneration) {
               throw new Error(
                 "The original workflow was closed or replaced before saving completed. No file was written.",
@@ -127,6 +139,9 @@ export function useWorkflowDocument({
               forceSaveAs || !snapshot.filePath ? null : snapshot.diskSource || null,
               mappingRef.current,
             );
+            slotDebug("save.native-result", { saveId, status: saved?.status,
+              path: saved?.path, committed: saved?.status === "saved", fileVersion: saved?.fileVersion,
+              live: isSlotDebugEnabled() ? summarizeSlotGraphState(getTabSnapshot(snapshot.id)) : null });
             if (saved?.status === "conflict") {
               if (forceSaveAs || !snapshot.filePath)
                 throw new Error(
@@ -166,6 +181,8 @@ export function useWorkflowDocument({
 
             // A tab can be edited, switched, closed or replaced during I/O.
             // Never restore the captured graph or rename another document.
+            slotDebug("save.before-metadata-commit", { saveId, tabId: snapshot.id,
+              live: isSlotDebugEnabled() ? summarizeSlotGraphState(getTabSnapshot(snapshot.id)) : null });
             updateTab(snapshot.id, (current) =>
               current.documentGeneration === snapshot.documentGeneration && mappingEpoch.current === mappingIdentity
                 ? {
@@ -207,6 +224,32 @@ export function useWorkflowDocument({
             setLastSavedAt(Date.now());
             setSaveStatus("saved");
             clearOperationNotice("save", snapshot);
+            // Slot edges are a derived presentation of skill bindings. A
+            // successful disk save must not leave a stale empty projection
+            // until the user reopens the file. Rebuild only for the same
+            // active document generation, using its CURRENT graph, never the
+            // pre-save snapshot (the user may have edited during I/O).
+            const liveAfterSave = getTabSnapshot();
+            slotDebug("save.before-slot-refresh", { saveId, activeTabId: liveAfterSave?.id,
+              generation: liveAfterSave?.documentGeneration, refreshEligible: Boolean(
+                liveAfterSave?.id === snapshot.id && liveAfterSave?.documentGeneration === snapshot.documentGeneration),
+              live: isSlotDebugEnabled() ? summarizeSlotGraphState(liveAfterSave) : null });
+            if (liveAfterSave?.id === snapshot.id &&
+                liveAfterSave.documentGeneration === snapshot.documentGeneration) {
+              try {
+                checkSlotConnection();
+                slotDebug("save.after-slot-refresh", { saveId,
+                  live: isSlotDebugEnabled() ? summarizeSlotGraphState(getTabSnapshot()) : null });
+              } catch (refreshError) {
+                // The disk commit already succeeded. A presentation refresh
+                // must not misreport that committed file as a failed save.
+                console.warn("Could not refresh slot connections after save:", refreshError);
+                slotDebug("save.slot-refresh-error", { saveId,
+                  error: String(refreshError?.message || refreshError) });
+              }
+            } else {
+              slotDebug("save.slot-refresh-skipped", { saveId, reason: "active-tab-or-generation-changed" });
+            }
             const newerChangesRemain =
               current?.documentGeneration === snapshot.documentGeneration && current.isModified;
             notify({
@@ -222,6 +265,7 @@ export function useWorkflowDocument({
             });
             return result;
           } catch (error) {
+            slotDebug("save.failed", { saveId, error: String(error?.message || error) });
             console.error("Save error:", error);
             setSaveStatus("error");
             const message = String(error?.message || error || "The save did not complete.");
@@ -243,6 +287,8 @@ export function useWorkflowDocument({
           }
         })
         .finally(() => {
+          slotDebug("save.finalize", { saveId,
+            live: isSlotDebugEnabled() ? summarizeSlotGraphState(getTabSnapshot(snapshot.id)) : null });
           updateTab(snapshot.id, (current) =>
             current.documentGeneration === snapshot.documentGeneration ? { diskSavePending: false } : null,
           );
@@ -255,7 +301,7 @@ export function useWorkflowDocument({
       saveQueueRef.current = operation.catch(() => null);
       return operation;
     },
-    [isDesktop, getTabSnapshot, updateTab, clearOperationNotice, notify],
+    [isDesktop, getTabSnapshot, updateTab, clearOperationNotice, checkSlotConnection, notify],
   );
 
   const finishGuard = useCallback((ticket) => {

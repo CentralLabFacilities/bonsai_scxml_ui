@@ -63,6 +63,11 @@ export const emptyRuntimeTimeline = () => ({
   lastSequence: 0,
   runId: null,
   outcome: null,
+  // The stop boundary is a real selectable snapshot, even if only the status
+  // endpoint confirms termination. The eventual recorded event replaces it.
+  stopConfirmed: false,
+  stopSequence: null,
+  eventHistory: [],
   scopes: {},
   variables: {},
   parameters: {},
@@ -173,7 +178,38 @@ export function appendRuntimeEvent(previous, message, maxFrames = 5000) {
   let history = previous.stateEntryHistory || [];
   let partiallyUnknown = previous.partiallyUnknown;
   let skillEntryCounts = previous.skillEntryCounts || {};
-  if (type === "status") status = String(data.value || "UNKNOWN");
+  if (type === "status") {
+    const reported = String(data.value || "UNKNOWN");
+    // A status other than STOPPED must not silently end a currently observed
+    // execution or clear parallel highlights. In particular COMPLETED can
+    // precede the actual stop acknowledgement.
+    status = ["RUNNING", "PAUSED"].includes(previous.status) &&
+      !["RUNNING", "PAUSED", "STOPPED"].includes(reported)
+      ? previous.status : reported;
+  }
+  const confirmedStop = type === "stopped" || (type === "status" && status === "STOPPED");
+  if (previous.stopConfirmed && confirmedStop && type !== "stopped" &&
+      previous.frames.some((frame) => frame.id === "run:stopped" && !frame.statusDerived)) {
+    // Do not downgrade an already recorded terminal event on HTTP refresh.
+    return previous;
+  }
+  if (previous.stopConfirmed && !confirmedStop) {
+    // Do not let buffered messages resurrect Live. Reconcile only events that
+    // demonstrably preceded a recorded Stop; without a stop sequence there is
+    // no safe execution-order boundary to use.
+    const sequence = Number(message.sequence);
+    const stopSequence = previous.stopSequence == null ? NaN : Number(previous.stopSequence);
+    if (!Number.isSafeInteger(sequence) || !Number.isSafeInteger(stopSequence) || sequence >= stopSequence ||
+        (previous.eventHistory || []).some((entry) => entry.sequence === message.sequence && entry.type === message.type)) {
+      return previous;
+    }
+    const history = [...(previous.eventHistory || []), message].sort((a, b) => {
+      const left = Number(a.sequence);
+      const right = Number(b.sequence);
+      return (Number.isSafeInteger(left) ? left : Infinity) - (Number.isSafeInteger(right) ? right : Infinity);
+    });
+    return history.reduce((state, event) => appendRuntimeEvent(state, event, maxFrames), emptyRuntimeTimeline());
+  }
   if (type === "started") {
     manualReadyStates.clear();
     status = "RUNNING";
@@ -182,11 +218,13 @@ export function appendRuntimeEvent(previous, message, maxFrames = 5000) {
   }
   if (type === "completed") {
     outcome = data.outcome === "failure" ? "failure" : "success";
-    status = outcome === "failure" ? "FAILED" : "COMPLETED";
-    active.clear();
-    manualReadyStates.clear();
+    // Completion can be published before the engine finishes Stop. Only
+    // state_exited or confirmed STOPPED changes the active configuration.
+    // Preserve the previous confirmed running/paused status until terminal
+    // status arrives rather than dropping sibling parallel lanes early.
+    if (!["RUNNING", "PAUSED"].includes(status)) status = outcome === "failure" ? "FAILED" : "COMPLETED";
   }
-  if (type === "stopped") {
+  if (confirmedStop) {
     status = "STOPPED";
     outcome = "stopped";
     active.clear();
@@ -360,11 +398,44 @@ export function appendRuntimeEvent(previous, message, maxFrames = 5000) {
       };
     }
   }
+  // Status-derived and recorded Stop share one stable frame identity. This
+  // preserves the user's historical selection when the real event arrives.
+  if (confirmedStop) {
+    const oldStop = finalized.findIndex((frame) => frame.id === "run:stopped");
+    const recorded = type === "stopped";
+    const stopFrame = {
+      id: "run:stopped",
+      sequence: recorded ? message.sequence : (oldStop >= 0 ? finalized[oldStop].sequence : undefined),
+      timestamp: recorded ? message.timestamp : (oldStop >= 0 ? finalized[oldStop].timestamp : message.timestamp),
+      receivedAtMs: Date.now(), receivedAtPerf: performance.now(),
+      type: "stopped", kind: "stop", phase: "stopped", state: "",
+      statusDerived: !recorded,
+      transition: null, transitions: [], activeStates: [],
+      enteredStates: [], exitedStates: [], exitingStates: [],
+      completedStates: [], finishedStates: [], stateEntryHistory: history,
+      events: recorded ? [message] : [], changes: [],
+      scopes, variables, parameters, slots: previous.slots || {}, partiallyUnknown, closed: true,
+    };
+    if (oldStop >= 0) {
+      // A late status refresh must not downgrade a real recorded stop event.
+      if (recorded || finalized[oldStop].statusDerived) {
+        finalized = [...finalized];
+        finalized[oldStop] = stopFrame;
+      }
+    } else {
+      finalized = [...finalized, stopFrame];
+    }
+  }
   const clipped = finalized.length > maxFrames ? finalized.slice(-maxFrames) : finalized;
+  const recordedStopSequence = type === "stopped" && Number.isSafeInteger(message.sequence)
+    ? message.sequence : previous.stopSequence;
   return {
     ...previous,
     status,
     outcome,
+    stopConfirmed: previous.stopConfirmed || confirmedStop,
+    stopSequence: recordedStopSequence,
+    eventHistory: [...(previous.eventHistory || []), message].slice(-15000),
     activeStates: [...active],
     manualReadyStates: [...manualReadyStates],
     stateEntryHistory: history,
@@ -391,8 +462,10 @@ export function invalidateRuntimeTimeline(previous) {
     ...previous,
     hasGap: true,
     partiallyUnknown: true,
-    activeStates: [],
-    manualReadyStates: [],
+    // A gap invalidates certainty, not the last confirmed skill observation.
+    // Do not erase every lane merely because the WebSocket reconnects.
+    activeStates: previous.activeStates,
+    manualReadyStates: previous.manualReadyStates,
     scopes,
     variables: flattenScopes(scopes),
     parameters: stale(previous.parameters || {}),

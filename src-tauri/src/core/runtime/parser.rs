@@ -1,6 +1,6 @@
 use super::types::{
     RuntimeDataSampleDto, RuntimeEntryDto, RuntimeLogDto, RuntimeParameterSampleDto,
-    RuntimeSlotSampleDto, RuntimeStepDto,
+    RuntimeSlotSampleDto, RuntimeStateEventDto, RuntimeStepDto,
 };
 
 #[derive(Debug, Clone)]
@@ -188,11 +188,29 @@ pub(crate) fn parse_runtime_log(text: &str) -> RuntimeLogDto {
         if line.component.eq_ignore_ascii_case("SkillStateMachine") {
             if let Some(state) = line.message.strip_prefix("OnEntry:") {
                 current_entry_state = normalize(state);
-                if result.first_entry.is_none() {
-                    result.first_entry = Some(RuntimeEntryDto {
+                if !current_entry_state.is_empty() {
+                    result.state_events.push(RuntimeStateEventDto {
                         timestamp: line.timestamp.to_string(),
                         state: current_entry_state.clone(),
                         line: line_number,
+                        kind: "entered".to_string(),
+                    });
+                    if result.first_entry.is_none() {
+                        result.first_entry = Some(RuntimeEntryDto {
+                            timestamp: line.timestamp.to_string(),
+                            state: current_entry_state.clone(),
+                            line: line_number,
+                        });
+                    }
+                }
+            } else if let Some(state) = line.message.strip_prefix("OnExit:") {
+                let state = normalize(state);
+                if !state.is_empty() {
+                    result.state_events.push(RuntimeStateEventDto {
+                        timestamp: line.timestamp.to_string(),
+                        state,
+                        line: line_number,
+                        kind: "exited".to_string(),
                     });
                 }
             }
@@ -308,6 +326,29 @@ mod tests {
         assert_eq!(parsed.parameter_samples[0].value, "0");
         assert_eq!(parsed.steps.len(), 1);
         assert_eq!(parsed.steps[0].target, "demo.Next#main");
+    }
+
+    #[test]
+    fn preserves_concurrent_lane_entries_and_explicit_exits_in_log_order() {
+        let log = concat!(
+            "12:00:00 INFO SkillStateMachine: OnEntry: demo.A#main\n",
+            "12:00:00 INFO SkillStateMachine: OnEntry: demo.B#main\n",
+            "12:00:01 INFO SkillStateMachine: onTransition: \"demo.A#main\" --> \"demo.A2#main\" event: \"A.success\"\n",
+            "12:00:02 INFO SkillStateMachine: OnExit: demo.A#main\n",
+            "12:00:03 INFO SkillStateMachine: OnEntry: demo.A2#main\n",
+        );
+        let parsed = parse_runtime_log(log);
+        assert_eq!(parsed.first_entry.as_ref().unwrap().state, "demo.A#main");
+        assert_eq!(parsed.steps.len(), 1);
+        let events: Vec<_> = parsed.state_events.iter()
+            .map(|event| (event.state.as_str(), event.kind.as_str(), event.line))
+            .collect();
+        assert_eq!(events, vec![
+            ("demo.A#main", "entered", 1),
+            ("demo.B#main", "entered", 2),
+            ("demo.A#main", "exited", 4),
+            ("demo.A2#main", "entered", 5),
+        ]);
     }
 
     #[test]

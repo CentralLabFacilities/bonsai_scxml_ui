@@ -465,7 +465,7 @@ export function useEditorContextMenu({
           updatePersistentEdgeControlPoints(contextEdgeId, nextControlPoints, edgeKind);
         }
       } else if (type === "delete-transition" && contextEdgeId) {
-        handleVisibleEdgesChange([{ id: contextEdgeId, type: "remove" }]);
+        handleVisibleEdgesChange([{ id: contextEdgeId, type: "remove", explicit: true }]);
       } else if (type === "open-slot-connection") {
         const skillNode = nodes.find((node) => node.id === contextMenu?.slotSkillNodeId);
         const access = contextMenu?.slotAccess;
@@ -510,7 +510,7 @@ export function useEditorContextMenu({
           });
         }, 30);
       } else if (type === "disconnect-slot" && contextEdgeId) {
-        handleVisibleEdgesChange([{ id: contextEdgeId, type: "remove" }]);
+        handleVisibleEdgesChange([{ id: contextEdgeId, type: "remove", explicit: true }]);
       }
 
       setContextMenu(null);

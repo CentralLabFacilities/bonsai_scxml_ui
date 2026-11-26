@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { appendRuntimeEvent, emptyRuntimeTimeline, invalidateRuntimeTimeline } from "../../utils/runtimeEventFrames.js";
 import { measureEditorTask } from "../../utils/editorPerf.js";
+import { isRuntimeStopEvent, selectRunFrameAfterEvent } from "../../utils/runtimeRunLifecycle.js";
 
 const initial = { ...emptyRuntimeTimeline(), index: -1, watching: true, revision: 0 };
 
@@ -26,13 +27,11 @@ export function useRuntimeEventTimeline() {
       if (next === previous) return;
       // Live mode always follows the tail; searching the entire (up to 5000
       // frame) history on each WebSocket message is unnecessary.
-      const retainedIndex = previous.watching
-        ? -1
-        : next.frames.findIndex((frame) => frame.id === previous.frames[previous.index]?.id);
+      // A confirmed Stop selects its final frame only from Live. Existing
+      // historical selections survive Stop and all later reconciliations.
       commit({
         ...next,
-        index: previous.watching ? next.frames.length - 1 : Math.max(0, retainedIndex),
-        watching: previous.watching,
+        ...selectRunFrameAfterEvent(previous, next, isRuntimeStopEvent(message)),
         revision: previous.revision + 1,
       });
     },
@@ -53,6 +52,7 @@ export function useRuntimeEventTimeline() {
   );
   const goLive = useCallback(() => {
     const previous = currentRef.current;
+    if (previous.stopConfirmed || previous.status === "STOPPED") return;
     commit({ ...previous, index: previous.frames.length - 1, watching: true, revision: previous.revision + 1 });
   }, [commit]);
   const markGap = useCallback(() => {

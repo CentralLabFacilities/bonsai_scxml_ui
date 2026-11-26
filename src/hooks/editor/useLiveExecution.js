@@ -1,9 +1,10 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getExportFullSkillName, getSharedScxmlStateKey } from "../../utils/editorScxml.js";
 import { isEditorCloneNode } from "../../utils/editorClones.js";
 import { sameRuntimeDocumentIgnoringPositions } from "../../utils/runtimeDocumentCompatibility.js";
 import { buildRuntimeTransitionEdgeIndex, findRuntimeTransitionEdgeIds } from "../../utils/runtimeTransitionMatching.js";
 import { measureEditorTask } from "../../utils/editorPerf.js";
+import { inspectedSubMachineSourceMatches, isRuntimeHistoryDebugEnabled, traceRuntimeHistory } from "../../utils/runtimeSnapshotNavigation.js";
 import { useDerivedGraphSnapshot } from "../graph/useEditorGraphMaintenance.js";
 import {
   getActiveParallelViews,
@@ -12,6 +13,7 @@ import {
   parallelCameraPlan,
   describeParallelLane,
   lastConfirmedParallelLaneTransitions,
+  indexParallelTimelineByLane,
   retainParallelCameraPlan,
 } from "../../utils/runtimeParallelContexts.js";
 
@@ -88,16 +90,20 @@ function sourceMatchesFile(source, parent, child, includeMapping) {
   let path = source;
   if (symbolic) {
     const base = text(includeMapping?.[symbolic[1]]);
-    if (!base) return false;
-    path = `${base}/${symbolic[2]}`;
+    path = base ? `${base}/${symbolic[2]}` : "";
   } else if (!normalize(path)) {
     const parentPath = text(parent.filePath).replace(/\\/g, "/");
-    if (!normalize(parentPath)) return false;
-    path = `${parentPath.slice(0, parentPath.lastIndexOf("/"))}/${path}`;
+    path = normalize(parentPath)
+      ? `${parentPath.slice(0, parentPath.lastIndexOf("/"))}/${path}`
+      : "";
   }
   const expected = normalize(path);
-  // Unknown or differently canonicalized paths stay at the wrapper.
-  return Boolean(expected && expected === normalize(child.filePath));
+  if (expected && expected === normalize(child.filePath)) return true;
+  // An includeMapping entry may be unavailable to the editor even though
+  // inspectWorkflowForEditorSource already resolved the child. Trust that
+  // captured disk inspection only when it came from this exact parent and
+  // source declaration; never associate tabs by their filename alone.
+  return inspectedSubMachineSourceMatches(source, parent, child);
 }
 
 function compileContexts(workflow, tabsSnapshot) {
@@ -111,7 +117,15 @@ function compileContexts(workflow, tabsSnapshot) {
     // Newly opened sub-SM tabs are checkpointed with savedFingerprint but do
     // not necessarily carry a separate fingerprint field until their first
     // edit. Missing current fingerprint is not a modified document.
-    if (!sameRuntimeDocumentIgnoringPositions(tab.savedFingerprint, tab.fingerprint ?? tab.savedFingerprint)) return;
+    if (!sameRuntimeDocumentIgnoringPositions(tab.savedFingerprint, tab.fingerprint ?? tab.savedFingerprint)) {
+      if (isRuntimeHistoryDebugEnabled()) traceRuntimeHistory("resolve.context-rejected", {
+        tabId: tab.id, reason: "semantic-fingerprint-mismatch",
+        parentTabId: tab.parentTabId || null, sourcePath: tab.sourcePath || null,
+        hasSavedFingerprint: typeof tab.savedFingerprint === "string",
+        hasCurrentFingerprint: typeof tab.fingerprint === "string",
+      });
+      return;
+    }
     if (documents.has(tab.id)) duplicates.add(tab.id);
     else documents.set(tab.id, compileDocument(tab));
   });
@@ -148,6 +162,21 @@ function compileContexts(workflow, tabsSnapshot) {
             sourceMatchesFile(group.src, context.document.tab, tab, workflow.includeMapping),
         );
         const child = children.length === 1 ? children[0] : null;
+        if (!child && isRuntimeHistoryDebugEnabled()) {
+          traceRuntimeHistory("resolve.child-context-rejected", {
+            parentTabId: context.document.tab.id, wrapper: group.identity, source: group.src,
+            candidateCount: children.length,
+            candidates: [...documents.values()]
+              .filter(({ tab }) => tab.parentTabId === context.document.tab.id || tab.sourcePath === group.src)
+              .map(({ tab }) => ({
+                tabId: tab.id,
+                parentMatches: tab.parentTabId === context.document.tab.id,
+                sourceMatches: text(tab.sourcePath) === group.src,
+                fileMatches: sourceMatchesFile(group.src, context.document.tab, tab, workflow.includeMapping),
+                hasDiskSource: Boolean(tab.diskSource?.src && tab.diskSource?.currentFilePath),
+              })),
+          });
+        }
         let ancestor = context;
         while (ancestor && ancestor.document !== child) ancestor = ancestor.parent;
         if (child && !ancestor && contexts.length < MAX_CONTEXTS) {
@@ -163,14 +192,58 @@ function compileContexts(workflow, tabsSnapshot) {
  * are invocation identities, not display labels: `Wait` and `Wait#child`
  * must never be resolved against each other's tabs. If a child has not been
  * opened, return its verified wrapper so navigation can load it first. */
-export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame) {
+export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame, focusTarget = null) {
   const model = compileContexts(workflow, tabsSnapshot || []);
-  if (!model || !frame) return null;
-  const candidates = [
+  if (!model || !frame) {
+    traceRuntimeHistory("resolve.unavailable", { hasWorkflow: Boolean(workflow?.id), hasFrame: Boolean(frame) });
+    return null;
+  }
+  const report = (result, reason, candidates) => {
+    if (isRuntimeHistoryDebugEnabled()) traceRuntimeHistory("resolve.snapshot", {
+      reason, result, candidates,
+      contexts: model.contexts.map((context) => ({
+        tabId: context.document.tab.id, suffix: context.suffix,
+        parentTabId: context.parent?.document.tab.id || null,
+      })),
+      wrappers: model.wrappers.map((wrapper) => ({
+        parentTabId: wrapper.context.document.tab.id, suffix: wrapper.suffix,
+        src: wrapper.group.src, identity: wrapper.group.identity,
+        childLoaded: model.contexts.some((context) =>
+          context.parent === wrapper.context && context.wrapper === wrapper.group),
+      })),
+      matches: candidates.map((id) => ({ id,
+        state: (model.states.get(id) || []).map((entry) => entry.context.document.tab.id),
+        container: (model.containerStates.get(id) || []).map((entry) => entry.context.document.tab.id),
+      })),
+    });
+    return result;
+  };
+  let candidates = [
     frame.transition?.source,
     frame.state,
     frame.transition?.target,
   ].map(runnerId).filter(Boolean);
+  // During historical lane following, the current frame may have been emitted
+  // by a different lane. Focus the selected lane's *as-of* active skill,
+  // never a sibling or a future entry. Overview resolves to the container.
+  if (focusTarget?.parallelKey) {
+    const view = getActiveParallelViews(model, (frame.activeStates || []).map(runnerId))
+      .find((item) => !item.exiting && item.key === focusTarget.parallelKey);
+    if (view) {
+      if (!focusTarget.laneId) {
+        return report({ tabId: view.context.document.tab.id, nodeId: view.node.id, state: null },
+          "parallel-overview", [focusTarget.parallelKey]);
+      }
+      const lane = view.lanes.find((item) => item.id === focusTarget.laneId);
+      if (lane) {
+        if (!lane.states.length) {
+          return report({ tabId: view.context.document.tab.id, nodeId: lane.id, state: null },
+            "parallel-lane-without-state", [focusTarget.laneId]);
+        }
+        candidates = [...lane.states].reverse();
+      }
+    }
+  }
   const unique = [...new Set(candidates)];
   const contexts = model.wrappers || EMPTY;
   const depth = (id) => Math.max(0, ...contexts.flatMap((wrapper) => {
@@ -188,7 +261,8 @@ export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame) {
     const matches = model.states.get(id) || model.containerStates.get(id) || EMPTY;
     if (matches.length === 1) {
       const entry = matches[0];
-      return { tabId: entry.context.document.tab.id, nodeId: entry.group.id, state: id };
+      return report({ tabId: entry.context.document.tab.id, nodeId: entry.group.id, state: id },
+        "unique-state", unique);
     }
     const nested = contexts
       .filter((wrapper) => id.length > wrapper.suffix.length && id.endsWith(wrapper.suffix))
@@ -196,8 +270,9 @@ export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame) {
     if (nested.length) {
       const wrapper = nested[0];
       const child = model.contexts.find((context) => context.parent === wrapper.context && context.wrapper === wrapper.group);
-      if (child) return { tabId: child.document.tab.id, nodeId: null, state: id };
-      return {
+      if (child) return report({ tabId: child.document.tab.id, nodeId: null, state: id },
+        "child-context-but-no-matching-node", unique);
+      return report({
         state: id,
         openWrapper: {
           parentTabId: wrapper.context.document.tab.id,
@@ -205,15 +280,16 @@ export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame) {
           src: wrapper.group.src,
           suffix: wrapper.suffix,
         },
-      };
+      }, "child-context-not-loaded", unique);
     }
     const matchingWrappers = contexts.filter((wrapper) => runnerId(wrapper.group.identity + wrapper.context.suffix) === id);
     if (matchingWrappers.length === 1) {
       const wrapper = matchingWrappers[0];
       // A snapshot for the wrapper itself navigates to its child document.
       const child = model.contexts.find((context) => context.parent === wrapper.context && context.wrapper === wrapper.group);
-      if (child) return { tabId: child.document.tab.id, nodeId: null, state: id };
-      return {
+      if (child) return report({ tabId: child.document.tab.id, nodeId: null, state: id },
+        "wrapper-loaded", unique);
+      return report({
         state: id,
         openWrapper: {
           parentTabId: wrapper.context.document.tab.id,
@@ -221,10 +297,10 @@ export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame) {
           src: wrapper.group.src,
           suffix: wrapper.suffix,
         },
-      };
+      }, "wrapper-not-loaded", unique);
     }
   }
-  return null;
+  return report(null, "no-matching-state-or-wrapper", unique);
 }
 
 /** Resolve a runtime skill ID against the same proven invocation contexts
@@ -344,6 +420,8 @@ export function useLiveExecution({
   visibleNodes = EMPTY,
   visibleEdges = EMPTY,
   fitView,
+  getViewport,
+  setViewport,
   switchTab,
   suspendFollow = false,
   getActiveDocumentIdentity,
@@ -447,6 +525,12 @@ export function useLiveExecution({
       uncertain: Boolean(liveExecution?.snapshot?.partiallyUnknown),
     })),
   })), [parallelViews, model, liveExecution?.snapshot?.partiallyUnknown]);
+  const runtimeLaneTimelineIndices = useMemo(
+    () => runtimeTimeline?.watching === false
+      ? indexParallelTimelineByLane(model, runtimeTimeline.frames)
+      : new Map(),
+    [model, runtimeTimeline?.frames, runtimeTimeline?.watching],
+  );
   const perLaneTransitions = useMemo(() => lastConfirmedParallelLaneTransitions(
     model, parallelViews, runtimeTimeline?.frames, liveExecution?.snapshot,
   ), [model, parallelViews, runtimeTimeline?.frames, liveExecution?.snapshot]);
@@ -556,6 +640,29 @@ export function useLiveExecution({
     [model, statesKey, validTabs, activeTabId, visibleNodes, liveActive],
     (previous) => projectLive(previous, model, JSON.parse(statesKey), validTabs, activeTabId, visibleNodes, liveActive),
   );
+  useEffect(() => {
+    if (!isRuntimeHistoryDebugEnabled() || liveExecution?.watching !== false) return;
+    const resolved = highlightedStates.map((state) => {
+      const matches = model?.states.get(state) || model?.containerStates.get(state) || EMPTY;
+      return { state, matches: matches.map((entry) => ({
+        tabId: entry.context.document.tab.id, nodeId: entry.group.id,
+        contextValid: contextValid(entry.context, validTabs),
+      })) };
+    });
+    traceRuntimeHistory("canvas.historical-projection", {
+      activeTabId, frameState: liveExecution?.snapshot?.state || null,
+      watching: liveExecution?.watching, status, following, liveActive, rootValid,
+      validTabs: [...validTabs], contexts: (model?.contexts || []).map((context) => ({
+        tabId: context.document.tab.id, suffix: context.suffix,
+        parentTabId: context.parent?.document.tab.id || null,
+      })),
+      resolved, unresolvedStates: projection.unresolvedStates,
+      paintedNodes: projection.nodes.filter((node) =>
+        /runtime-log-target-node|runtime-live-context-node/.test(node.className || "")
+      ).map((node) => ({ id: node.id, type: node.type })).slice(0, 40),
+    });
+  }, [liveExecution?.watching, liveExecution?.snapshot, activeTabId, validTabs,
+    highlightedStates.join("|"), model, status, following, liveActive, rootValid, projection]);
   // The runtime still considers a skill active after it emits an exit event
   // while Manual Events is enabled. Its running ring must nevertheless stop.
   // Resolve by the same invocation-qualified state map as other highlights;
@@ -597,6 +704,32 @@ export function useLiveExecution({
       return { ...node, className: existing.join(" ") };
     });
   }, [projection.nodes, activeTransition, liveActive, status, liveExecution?.watching, manualReadyNodeIds, liveExecution?.parallelFocus, presentedParallelViews, activeTabId]);
+  useEffect(() => {
+    if (!isRuntimeHistoryDebugEnabled() || liveExecution?.watching !== false) return;
+    traceRuntimeHistory("canvas.final-highlights", {
+      activeTabId, liveActive,
+      nodes: runtimeNodes.filter((node) => /runtime-(?:log-target-node|live-context-node|live-transition-source|live-transition-target|followed-lane)/
+        .test(node.className || "")).slice(0, 40).map((node) => ({ id: node.id, className: node.className })),
+      edges: runtimeEdges.filter((edge) => /runtime-live-active-edge/.test(edge.className || ""))
+        .slice(0, 40).map((edge) => ({ id: edge.id, className: edge.className })),
+    });
+  }, [liveExecution?.watching, activeTabId, liveActive, runtimeNodes, runtimeEdges]);
+  const historicalSnapshotCameraIds = useMemo(() => {
+    if (liveExecution?.watching !== false || liveExecution?.parallelFocus?.laneId ||
+        liveExecution?.historyOverviewKey || !model) return EMPTY;
+    const state = runnerId(liveExecution?.snapshot?.transition?.source || liveExecution?.snapshot?.state);
+    const matches = model.states.get(state) || model.containerStates?.get(state) || EMPTY;
+    return matches.length === 1
+      ? projectEntry(matches[0], activeTabId, validTabs, visibleById).cameraIds
+      : EMPTY;
+  }, [liveExecution?.watching, liveExecution?.parallelFocus?.laneId,
+      liveExecution?.historyOverviewKey, liveExecution?.snapshot?.transition?.source, liveExecution?.snapshot?.state,
+      model, activeTabId, validTabs, visibleById]);
+  const explicitHistoricalCameraIds = useMemo(() => {
+    const target = liveExecution?.historicalFocusTarget;
+    if (liveExecution?.watching !== false || target?.tabId !== activeTabId) return EMPTY;
+    return (target.nodeIds || []).filter((id) => visibleById.has(id));
+  }, [liveExecution?.watching, liveExecution?.historicalFocusTarget, activeTabId, visibleById]);
   const followRef = useRef({ model: null, focusKey: null, enabled: false, pending: null });
   const explicitFocus = liveExecution?.focusRequest !== followRef.current.focusRequest;
   const wantsCamera = following && Boolean(liveExecution?.followCamera) &&
@@ -606,11 +739,18 @@ export function useLiveExecution({
   const attemptedOpenRef = useRef({
     workflow: null,
     keys: new Set(),
+    retryCounts: new Map(),
     parallelLocks: new Map(),
     manualTab: false,
     lastTab: null,
     expectedTab: null,
   });
+  const [autoOpenRetryRevision, setAutoOpenRetryRevision] = useState(0);
+  const autoOpenRetryTimersRef = useRef(new Set());
+  useEffect(() => () => {
+    for (const timer of autoOpenRetryTimersRef.current) clearTimeout(timer);
+    autoOpenRetryTimersRef.current.clear();
+  }, []);
   // Invocation suffixes are the authoritative context identifiers used by
   // Bonsai runtime IDs. Keep them available to the timeline even after a
   // child execution finishes, so only the sub-SM part becomes a display badge.
@@ -676,6 +816,7 @@ export function useLiveExecution({
       attemptedOpenRef.current = {
         workflow,
         keys: new Set(),
+        retryCounts: new Map(),
         parallelLocks: new Map(),
         manualTab: false,
         lastTab: activeTabId,
@@ -685,7 +826,10 @@ export function useLiveExecution({
     const nav = attemptedOpenRef.current;
     if (nav.lastTab !== null && nav.lastTab !== activeTabId) {
       // Switching tabs manually takes precedence until a new Parallel run.
-      if (nav.expectedTab !== "*" && nav.expectedTab !== activeTabId) nav.manualTab = true;
+      // Historical tab changes come from App's snapshot owner resolver.
+      // They are not user tab selections and must not poison later live follow.
+      if (liveExecution?.watching !== false && nav.expectedTab !== "*" && nav.expectedTab !== activeTabId)
+        nav.manualTab = true;
       nav.expectedTab = null;
     }
     nav.lastTab = activeTabId;
@@ -756,16 +900,38 @@ export function useLiveExecution({
         )[0];
         if (selected) nav.parallelLocks.set(view.key, selected.suffix);
       }
+      // Wrapper-level entries can arrive before any child skill entry.
+      // Opening must not depend on the engine publishing a child leaf first.
+      const justEntered = (liveExecution?.snapshot?.enteredStates || []).map(runnerId);
+      const exited = new Set((liveExecution?.snapshot?.exitedStates || []).map(runnerId));
+      const currentTransitionTargets = transitions.map((item) => runnerId(item.target));
+      const wrapperIsActive = (wrapper) => {
+        const wrapperState = runnerId(wrapper.group.identity + wrapper.context.suffix);
+        return [...currentStates, ...justEntered, ...currentTransitionTargets].some((state) =>
+          ((state.length > wrapper.suffix.length && state.endsWith(wrapper.suffix)) || state === wrapperState) &&
+          !exited.has(state),
+        );
+      };
+      // Some engines publish the sub-SM wrapper entry before any child leaf,
+      // so getActiveParallelViews() cannot yet resolve it as a lane state.
+      // For an *explicitly followed* lane, that recorded wrapper entry is
+      // sufficient to establish the lane lock. It never selects a sibling.
+      if (choice?.parallelKey && choice?.laneId && !nav.parallelLocks.has(choice.parallelKey)) {
+        const selectedWrapper = model.wrappers.find((wrapper) => {
+          const owner = parallelOf(wrapper.context, wrapper.group.id);
+          return wrapperIsActive(wrapper) && owner?.key === choice.parallelKey && owner.lane?.id === choice.laneId;
+        });
+        if (selectedWrapper) nav.parallelLocks.set(choice.parallelKey, selectedWrapper.suffix);
+      }
       // Allow the same wrapper to auto-open again on a later invocation.
-      const activeWrapperKeys = new Set(model.wrappers.filter((wrapper) =>
-        currentStates.some((state) => state.length > wrapper.suffix.length && state.endsWith(wrapper.suffix)),
-      ).map((wrapper) => `${wrapper.context.document.tab.id}:${wrapper.group.id}:${wrapper.suffix}`));
+      const activeWrapperKeys = new Set(model.wrappers.filter(wrapperIsActive)
+        .map((wrapper) => `${wrapper.context.document.tab.id}:${wrapper.group.id}:${wrapper.suffix}`));
       for (const key of nav.keys) if (!activeWrapperKeys.has(key)) nav.keys.delete(key);
       const wrappers = model.wrappers.filter(
         (wrapper) =>
           wrapper.context.document.tab.id === activeTabId &&
           contextValid(wrapper.context, validTabs) &&
-          currentStates.some((state) => state.length > wrapper.suffix.length && state.endsWith(wrapper.suffix)),
+          wrapperIsActive(wrapper),
       );
       const eligible = wrappers.filter((wrapper) => {
         const owner = parallelOf(wrapper.context, wrapper.group.id);
@@ -790,7 +956,32 @@ export function useLiveExecution({
           // The child is opened by the existing navigation callback;
           // don't concurrently switch tabs based on other lanes.
           nav.expectedTab = "*";
-          void onOpenSubMachine(wrapper.group.src, wrapper.group.identity, { runtimeNavigation: true });
+          const releaseFailedAttempt = () => {
+            nav.keys.delete(key);
+            if (nav.expectedTab === "*") nav.expectedTab = null;
+            // A transient inspection/hydration failure used to strand a
+            // long-running Wait: no new event meant no new effect and thus
+            // no retry. Make ONE bounded, delayed retry while the same
+            // execution and automatic navigation still own this tab.
+            const count = nav.retryCounts.get(key) || 0;
+            if (count >= 1) return;
+            nav.retryCounts.set(key, count + 1);
+            const timer = setTimeout(() => {
+              autoOpenRetryTimersRef.current.delete(timer);
+              if (attemptedOpenRef.current === nav && !nav.manualTab) {
+                setAutoOpenRetryRevision((revision) => revision + 1);
+              }
+            }, 500);
+            autoOpenRetryTimersRef.current.add(timer);
+          };
+          void Promise.resolve(onOpenSubMachine(wrapper.group.src, wrapper.group.identity, { runtimeNavigation: true }))
+            .then((opened) => {
+              if (!opened) releaseFailedAttempt();
+            })
+            .catch((error) => {
+              releaseFailedAttempt();
+              console.warn("Runtime sub-SM auto-open failed:", error);
+            });
         }
       }
     }
@@ -831,9 +1022,13 @@ export function useLiveExecution({
     model,
     statesKey,
     wantsCamera,
+    autoOpenRetryRevision,
     liveExecution?.autoOpenSubMachines,
     liveExecution?.parallelFocus,
     liveExecution?.watching,
+    liveExecution?.snapshot?.enteredStates,
+    liveExecution?.snapshot?.exitedStates,
+    transitions,
     liveExecution?.autoExpandCompounds,
     liveExecution?.autoExpandParallels,
     activeTabId,
@@ -854,12 +1049,14 @@ export function useLiveExecution({
     const focusKey = exitedParallelKeys.length
       ? `parallel-exit:${exitedParallelKeys.join("|")}:${statesKey}:${transitions.map((item) => item.target).join("|")}`
       : parallelPlan?.key || `states:${statesKey}`;
-    const changed = follow.workflow !== workflow || follow.focusKey !== focusKey;
+    const changed = follow.workflow !== workflow || follow.focusKey !== focusKey ||
+      (follow.tabId !== activeTabId && activeTabId !== workflow?.id);
     // Explicit historical snapshot focus must also work when the active state
     // did not change (or when the editor camera was moved manually).
     const requested = follow.focusRequest !== liveExecution?.focusRequest;
     // Resume/toggling Run options must not recenter a manually moved viewport.
     follow.workflow = workflow;
+    follow.tabId = activeTabId;
     follow.model = model;
     follow.focusKey = focusKey;
     follow.enabled = wantsCamera;
@@ -876,6 +1073,10 @@ export function useLiveExecution({
     }
     const request = follow.pending;
     if (!wantsCamera || !liveActive || !request || !rootValid) {
+      if (liveExecution?.watching === false && requested) traceRuntimeHistory("camera.skipped", {
+        activeTabId, status, wantsCamera, liveActive, hasRequest: Boolean(request), rootValid,
+        focusRequest: liveExecution?.focusRequest,
+      });
       follow.pending = null;
       return undefined;
     }
@@ -895,10 +1096,17 @@ export function useLiveExecution({
         request.fingerprint !== activeFingerprint ||
         (getActiveDocumentIdentity && request.identity !== currentIdentity))
     ) {
+      if (liveExecution?.watching === false) traceRuntimeHistory("camera.cancelled", {
+        reason: "active-document-identity-changed", requestedTabId: request.tabId,
+        activeTabId, requestedGeneration: request.generation, activeDocumentGeneration,
+      });
       follow.pending = null; // Manual switch/edit must not be fought by a late frame.
       return undefined;
     }
-    if (suspendFollow || typeof window === "undefined") return undefined;
+    if (suspendFollow || typeof window === "undefined") {
+      if (liveExecution?.watching === false) traceRuntimeHistory("camera.wait", { reason: "follow-suspended-or-no-window", activeTabId });
+      return undefined;
+    }
     const identity = getActiveDocumentIdentity?.();
     let cancelled = false;
     const frames = new Set();
@@ -917,30 +1125,83 @@ export function useLiveExecution({
     // states remaining in the child. In that case projectLive() falls back
     // to the root, but the transition still belongs to the open sub-SM.
     // Focus its resolved source/target here instead of switching tabs.
-    if (!parallelPlan && !exitTargetCameraIds.length && !activeTransition?.cameraIds.length &&
+    if (liveExecution?.watching !== false && !parallelPlan && !exitTargetCameraIds.length && !activeTransition?.cameraIds.length &&
         projection.targetTabId && projection.targetTabId !== activeTabId && switchTab) {
       schedule(() => {
         request.expectedTabId = projection.targetTabId;
         switchTab(projection.targetTabId);
       });
-    } else if ((exitTargetCameraIds.length || parallelPlan?.cameraIds.length || (!parallelPlan && (activeTransition?.cameraIds.length || projection.cameraIds.length))) && fitView) {
-      if (isCanvasPlacementReady && !isCanvasPlacementReady(identity)) return undefined;
+    } else if ((explicitHistoricalCameraIds.length || historicalSnapshotCameraIds.length || exitTargetCameraIds.length || parallelPlan?.cameraIds.length || (!parallelPlan && (activeTransition?.cameraIds.length || projection.cameraIds.length))) && fitView) {
+      if (isCanvasPlacementReady && !isCanvasPlacementReady(identity)) {
+        if (liveExecution?.watching === false) traceRuntimeHistory("camera.wait", { reason: "canvas-placement", activeTabId });
+        return undefined;
+      }
+      let failedFits = 0;
       const fit = () => {
-        follow.pending = null;
-        const ids = exitTargetCameraIds.length
-          ? exitTargetCameraIds
-          : parallelPlan
-            ? parallelPlan.cameraIds
+        const ids = explicitHistoricalCameraIds.length
+          ? explicitHistoricalCameraIds
+          : historicalSnapshotCameraIds.length
+            ? historicalSnapshotCameraIds
+          : exitTargetCameraIds.length
+            ? exitTargetCameraIds
+            : parallelPlan
+              ? parallelPlan.cameraIds
           : activeTransition?.cameraIds.length
             ? activeTransition.cameraIds
             : projection.cameraIds;
-        // One camera operation per focus request. A second viewport
-        // adjustment after fitView caused replay to jump upward twice.
-        // The editor/run overlay layout, rather than a delayed second
-        // pan, is responsible for keeping controls accessible.
-        fitView({ nodes: ids.map((id) => ({ id })), padding: 0.55, duration: 300, maxZoom: 1.15 });
+        if (liveExecution?.watching === false) traceRuntimeHistory("camera.fit-requested", {
+          activeTabId, ids, explicit: Boolean(explicitHistoricalCameraIds.length),
+          childView: activeTabId !== workflow?.id, focusRequest: liveExecution?.focusRequest,
+        });
+        // Keep ordinary Run focus stable; sub-SM tabs receive a modest
+        // screen-space downward offset after the fit is calculated.
+        const childView = activeTabId !== workflow?.id &&
+          model?.contexts.some((context) => context.parent && context.document.tab.id === activeTabId);
+        if (childView && getViewport && setViewport) {
+          // Position active execution below the canvas midline, away from
+          // the top bar. If the runtime mapping is unavailable, openTab's
+          // ordinary initial fit still keeps the child graph visible.
+          void Promise.resolve(fitView({ nodes: ids.map((id) => ({ id })), padding: 0.55, duration: 0, maxZoom: 1.15 }))
+            .then((applied) => {
+              if (liveExecution?.watching === false) traceRuntimeHistory("camera.fit-result", {
+                activeTabId, ids, applied, stillOwned: owned(), failedFits,
+              });
+              if (!owned()) return;
+              if (applied === false) {
+                if (++failedFits <= 3) schedule(fit);
+                else {
+                  follow.pending = null;
+                  console.warn("Runtime sub-SM camera could not fit its measured target nodes:", ids);
+                }
+                return;
+              }
+              const viewport = getViewport();
+              follow.pending = null;
+              void setViewport({ ...viewport, y: viewport.y + 76 }, { duration: 300 });
+            })
+            .catch((error) => {
+              traceRuntimeHistory("camera.fit-error", { activeTabId, message: String(error?.message || error) });
+              if (owned()) follow.pending = null;
+              console.warn("Runtime sub-SM focus failed:", error);
+            });
+        } else {
+          follow.pending = null;
+          const result = fitView({ nodes: ids.map((id) => ({ id })), padding: 0.55, duration: 300, maxZoom: 1.15 });
+          if (liveExecution?.watching === false && isRuntimeHistoryDebugEnabled()) {
+            void Promise.resolve(result)
+              .then((applied) => traceRuntimeHistory("camera.fit-result", { activeTabId, ids, applied }))
+              .catch((error) => traceRuntimeHistory("camera.fit-error", {
+                activeTabId, message: String(error?.message || error),
+              }));
+          }
+        }
       };
       schedule(fit);
+    } else if (liveExecution?.watching === false && requested) {
+      traceRuntimeHistory("camera.no-target", { activeTabId, explicitHistoricalCameraIds,
+        historicalSnapshotCameraIds, projectionCameraIds: projection.cameraIds,
+        parallelCameraIds: parallelPlan?.cameraIds || [],
+      });
     }
     return () => {
       cancelled = true;
@@ -952,6 +1213,7 @@ export function useLiveExecution({
     wantsCamera,
     action,
     liveExecution?.focusRequest,
+    liveExecution?.watching,
     liveActive,
     rootValid,
     activeTabId,
@@ -961,10 +1223,14 @@ export function useLiveExecution({
     projection,
     activeTransition,
     fitView,
+    getViewport,
+    setViewport,
     switchTab,
     getActiveDocumentIdentity,
     parallelPlan?.key,
     parallelPlan?.cameraIds,
+    historicalSnapshotCameraIds,
+    explicitHistoricalCameraIds,
     exitTargetCameraIds,
     exitedParallelKeys,
     transitions,
@@ -978,6 +1244,7 @@ export function useLiveExecution({
     liveActive,
     unresolvedStates: projection.unresolvedStates,
     runtimeParallelViews: presentedParallelViews,
+    runtimeLaneTimelineIndices,
     runtimeExitedParallelKeys: exitedParallelKeys,
     runtimeActiveSubMachines: activeSubMachines,
     snapshotInvocationSuffixes,

@@ -1,7 +1,7 @@
 const SLOT_DEBUG_FLAG = "BONSAI_SLOT_DEBUG";
 const SLOT_DEBUG_BUFFER = "__BONSAI_SLOT_DEBUG_BUFFER__";
 const SLOT_DEBUG_SEQUENCE = "__BONSAI_SLOT_DEBUG_SEQUENCE__";
-const SLOT_DEBUG_MAX_ENTRIES = 300;
+const SLOT_DEBUG_MAX_ENTRIES = 500;
 
 const getWindow = () => (typeof window !== "undefined" ? window : null);
 
@@ -40,6 +40,19 @@ const installDebugHelpers = (target) => {
     target[SLOT_DEBUG_BUFFER] = [];
     target[SLOT_DEBUG_SEQUENCE] = 0;
     console.info("[Bonsai Slot Debug] trace cleared");
+  };
+  target.BONSAI_SLOT_DEBUG_DOWNLOAD = () => {
+    const blob = new Blob([target.BONSAI_SLOT_DEBUG_DUMP()], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = target.document.createElement("a");
+    link.href = url;
+    link.download = `bonsai-slot-save-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    target.document.body.append(link);
+    try { link.click(); } finally {
+      link.remove();
+      // Keep the object URL alive until the browser has accepted the download.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   };
 };
 
@@ -124,3 +137,100 @@ export const summarizeProblems = (problems = []) =>
     message: String(problem?.message || ""),
     nodeId: String(problem?.nodeId || problem?.stateId || problem?.sourceNodeId || ""),
   }));
+
+/** Editor-only save diagnostics: binding identities and visual edge endpoints, never slot values. */
+export const summarizeSlotGraphState = (state = {}) => {
+  const nodes = Array.isArray(state?.nodes) ? state.nodes : [];
+  const slotNodes = Array.isArray(state?.slotNodes) ? state.slotNodes : [];
+  const slotEdges = Array.isArray(state?.slotEdges) ? state.slotEdges : [];
+  const manualSlots = Array.isArray(state?.manualSlots) ? state.manualSlots : [];
+  const bindings = [];
+  for (const node of nodes) {
+    for (const [field, access] of [["inSlots", "read"], ["outSlots", "write"]]) {
+      for (const slot of node?.data?.[field] || []) {
+        bindings.push({
+          nodeId: node.id,
+          state: node?.data?.fullSkillName || node?.data?.label || "",
+          access,
+          key: slot?.key || "",
+          path: slot?.path || "",
+          definitionMissing: Boolean(slot?.definitionMissing),
+        });
+      }
+    }
+  }
+  return {
+    nodeCount: nodes.length,
+    bindingCount: bindings.length,
+    bindings: bindings.slice(0, 35),
+    bindingSampleTruncated: bindings.length > 35,
+    slotNodeCount: slotNodes.length,
+    slotNodes: slotNodes.slice(0, 25).map((node) => ({
+      id: node?.id,
+      path: node?.data?.path || node?.data?.slotPath || "",
+      clone: Boolean(node?.data?.isSlotClone),
+    })),
+    slotEdgeCount: slotEdges.length,
+    slotEdges: slotEdges.slice(0, 35).map((edge) => ({
+      id: edge?.id,
+      source: edge?.source,
+      target: edge?.target,
+      sourceHandle: edge?.sourceHandle,
+      targetHandle: edge?.targetHandle,
+      access: edge?.data?.access,
+      path: edge?.data?.path,
+      key: edge?.data?.slotKey,
+      semanticSkillId: edge?.data?.skillNodeId,
+      inheritedChild: Boolean(edge?.data?.subMachineInherited),
+    })),
+    slotEdgeSampleTruncated: slotEdges.length > 35,
+    manualSlotCount: manualSlots.length,
+    manualSlots: manualSlots.slice(0, 25).map((slot) => ({
+      key: slot?.key,
+      state: slot?.state,
+      path: slot?.path || slot?.inherited?.xpath,
+      kind: slot?.slotKind,
+      inherited: Boolean(slot?.inherited),
+    })),
+  };
+};
+
+export const summarizeSavedSlotXml = (xml) => {
+  // Capture exactly what the serializer handed to the native Save command,
+  // without logging the entire SCXML (which may include private expressions).
+  const declarations = [...String(xml || "").matchAll(/<(inheritSlot|slot)\b([^>]*)\/?\s*>/g)].map((match) => {
+    const attribute = (key) => match[2].match(new RegExp(`\\b${key}\\s*=\\s*["']([^"']*)["']`))?.[1] || "";
+    return { kind: match[1], state: attribute("state"), key: attribute("key"), xpath: attribute("xpath") };
+  });
+  return {
+    xmlLength: String(xml || "").length,
+    declarationCount: declarations.length,
+    declarations: declarations.slice(0, 35),
+    truncated: declarations.length > 35,
+  };
+};
+
+// Only diagnose actual slot graph mutations. Dragging nodes without touching
+// their binding arrays must not flood or slow down the trace.
+const bindingSignature = (nodes = []) =>
+  (nodes || []).map((node) => [
+    node?.id,
+    ...(node?.data?.inSlots || []).map((slot) => `r:${slot?.key}:${slot?.path}:${Boolean(slot?.definitionMissing)}`),
+    "/",
+    ...(node?.data?.outSlots || []).map((slot) => `w:${slot?.key}:${slot?.path}:${Boolean(slot?.definitionMissing)}`),
+  ].join("|")).join(";");
+
+export const traceSlotGraphMutation = (source, before, after) => {
+  if (!isSlotDebugEnabled()) return;
+  const changed = ["slotNodes", "slotEdges", "manualSlots"].filter((field) => before?.[field] !== after?.[field]);
+  if (before?.nodes !== after?.nodes && bindingSignature(before?.nodes) !== bindingSignature(after?.nodes)) {
+    changed.push("nodeBindings");
+  }
+  if (!changed.length) return;
+  slotDebug("graph.mutation", {
+    source, changed,
+    before: summarizeSlotGraphState(before),
+    after: summarizeSlotGraphState(after),
+    caller: new Error().stack?.split("\n").slice(2, 9).join("\n"),
+  });
+};
