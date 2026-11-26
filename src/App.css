@@ -10948,18 +10948,6 @@ dialog.skill-paste-choice-overlay {
   color: #9a3412;
   border-color: #fb923c;
 }
-.runtime-commander-last-sent {
-  min-width: 0;
-  max-width: 160px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #c2410c;
-  font-size: 11px;
-}
-.runtime-commander-last-sent strong {
-  color: inherit;
-}
 .runtime-commander-auto-state {
   font-size: 10px;
   font-weight: 700;
@@ -13099,6 +13087,14 @@ dialog.container-delete-dialog-overlay::backdrop {
 .runtime-commander-event-entry { position: relative; flex: 1 1 auto; display: block; min-width: 0; }
 .runtime-commander-event-entry > .ui-input { display: block; width: 100%; box-sizing: border-box; }
 .runtime-commander-event-entry > .runtime-commander-event-options { left: 0; right: 0; width: 100%; box-sizing: border-box; }
+/* The observed Ready event is the field value, with the same orange emphasis
+   used for Ready choices in the dropdown. Typed/unready events stay neutral. */
+.runtime-commander-manual-event .runtime-commander-event-entry > .ui-input.runtime-commander-event-ready {
+  color: #c2410c;
+  background: #fff7ed;
+  border-color: #fb923c;
+  font-weight: 700;
+}
 
 /* Loading can always be retried while connected. The hover state makes that
    affordance visible without competing with ongoing operation status. */

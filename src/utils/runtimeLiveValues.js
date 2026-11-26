@@ -81,3 +81,14 @@ export function decorateLiveRuntimeNodes(nodes, frame, parameterNodeIds = null) 
     return { ...node, data: { ...node.data, runtimeParameterValues } };
   });
 }
+
+/** Display a newly observed Ready event without clobbering a typed choice.
+ * Keep the configured fallback selectable while preserving an intentionally
+ * cleared input, rather than snapping an edited empty field to a default. */
+export function resolveManualEventInput(inputValue, manuallyEdited, readyEventName, fallbackEventName) {
+  const displayValue = manuallyEdited ? inputValue : (readyEventName || inputValue);
+  return {
+    displayValue,
+    selectedEventName: displayValue.trim() || (!manuallyEdited ? fallbackEventName : ""),
+  };
+}

@@ -75,6 +75,15 @@ export function historicalSnapshotCameraNodeIds(owner, frame, focusTarget, resol
   return [...new Set(endpoints.length ? endpoints : [owner.nodeId])];
 }
 
+/** React Flow fitView centers on the canvas geometry, but the runtime UI
+ * occupies part of the upper viewport. Apply the existing child-document
+ * correction when focusing a sourced sub-SM wrapper from its parent as well.
+ * Ordinary parent skills/containers keep their previous centered fit. */
+export function runtimeSubMachineFocusOffsetY(targetNodeIds, visibleById, childView = false) {
+  if (childView) return 76;
+  return (targetNodeIds || []).some((id) => visibleById?.get(id)?.type === "submachine") ? 76 : 0;
+}
+
 /** Wait for the owning graph to be rendered, not merely for the tab to exist.
  * Hidden nodes (collapsed ancestors) must be expanded before camera fitting. */
 export function historicalCameraNodesVisible(ids, renderedNodes) {

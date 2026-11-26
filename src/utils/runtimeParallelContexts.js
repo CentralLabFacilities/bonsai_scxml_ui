@@ -395,6 +395,102 @@ export function getExitedParallelKeys(model, transitions = []) {
   return [...result];
 }
 
+/** Proven invocation-scoped Parallel ownership for a runtime state. A short
+ * skill/event name must never be used as a lane identifier. */
+export function runtimeParallelKeysForState(model, state) {
+  if (!model || !state) return [];
+  return [...new Set(parallelOwnersOfState(model, state).map((owner) => owner.key))];
+}
+
+/** A recorded exit of the Parallel container itself proves that every lane
+ * has exited, even if the transition feed did not resolve its exit target.
+ * Exiting an ordinary compound, wrapper or skill does NOT prove this. */
+export function runtimeParallelKeysForExplicitContainerExit(model, state) {
+  const id = canonicalRuntimeId(state);
+  const matches = model?.containerStates?.get(id) || [];
+  if (matches.length !== 1) return [];
+  const { context, group } = matches[0];
+  const node = context.document.byId.get(group.id);
+  return node?.type === "parallel" ? [parallelKey({ node, context })] : [];
+}
+
+/** Possible emitting skills recorded at the moment a send was observed.
+ * This is a set of candidates, NOT a claim that any one lane sent the event. */
+export function possibleRuntimeSourcesForSkillEvent(eventName, activeStates = []) {
+  const skill = String(eventName || "").split(".")[0];
+  if (!skill) return [];
+  return [...new Set(activeStates)].filter((state) => canonicalRuntimeId(state).split("#")[0] === skill);
+}
+
+/** Two same-class skills in separate lanes may emit the same event. We cannot
+ * identify the emitting lane, but when EVERY plausible source is within one
+ * Parallel, the pending event can safely be tied to that Parallel invocation.
+ * This does not claim an exact source or enable source-specific dispatch. */
+export function commonParallelKeysForEmittedSkillEvent(model, eventName, activeStates = []) {
+  if (!model) return [];
+  const matchingStates = possibleRuntimeSourcesForSkillEvent(eventName, activeStates);
+  if (!matchingStates.length) return [];
+  const owners = matchingStates.map((state) => runtimeParallelKeysForState(model, state));
+  return owners[0].filter((key) => owners.every((keys) => keys.includes(key)));
+}
+
+/** Classify one recorded exit transition against the compiled SCXML hierarchy.
+ * When the target is outside a Parallel, ALL active states owned by that
+ * Parallel are cancelled (including siblings waiting in Manual Events mode).
+ * Unknown/ambiguous endpoints never prove an exit. */
+export function classifyConfirmedParallelExit(model, transition, activeStates = []) {
+  const exitedParallelKeys = getExitedParallelKeys(model, transition ? [{
+    source: canonicalRuntimeId(transition.source),
+    target: canonicalRuntimeId(transition.target),
+  }] : []);
+  if (!exitedParallelKeys.length) return { exitedParallelKeys: [], cancelledStates: [] };
+  const exited = new Set(exitedParallelKeys);
+  const cancelledStates = [...new Set(activeStates)].filter((state) =>
+    parallelOwnersOfState(model, state).some((owner) => exited.has(owner.key)));
+  return { exitedParallelKeys, cancelledStates };
+}
+
+/** Pending manual completion events belong to the invocation that emitted
+ * them, not merely to an event name (which may also be used outside a lane).
+ * Never release a cancelled sibling's pending completion on Manual -> Auto. */
+export function prunePendingManualEventsForParallelExit(events, exitedParallelKeys, resolveStateKeys = () => []) {
+  if (!exitedParallelKeys?.length || !events?.length) return events;
+  const exited = new Set(exitedParallelKeys);
+  return events.filter((entry) => {
+    const keys = entry.parallelKeys?.length ? entry.parallelKeys : (entry.sourceState ? resolveStateKeys(entry.sourceState) : []);
+    if (keys.some((key) => exited.has(key))) return false;
+    // An ambiguous same-name event can have several possible emitters. It is
+    // safe to discard only when EVERY recorded candidate belongs to an exited
+    // Parallel. Otherwise an unrelated active skill could still own it.
+    const candidates = entry.possibleSourceStates || [];
+    return !candidates.length || !candidates.every((state) =>
+      resolveStateKeys(state).some((key) => exited.has(key)));
+  });
+}
+
+/** A recorded state exit invalidates its pending completion even if no
+ * source/target transition could be resolved. For an ambiguous same-name send,
+ * keep it until all possible emitting skills have exited. */
+/** A manual fire_event acknowledgement may arrive after the next skill has
+ * emitted the SAME event name. Consume only entries present when the HTTP
+ * request was issued, never newer Ready records. Entries are immutable objects
+ * in the Run queue; reference identity denotes one observed occurrence. */
+export function consumePendingManualEventsForDispatch(currentEvents, dispatchedEntries = []) {
+  if (!dispatchedEntries.length) return currentEvents;
+  const dispatched = new Set(dispatchedEntries);
+  return currentEvents.filter((entry) => !dispatched.has(entry));
+}
+
+export function prunePendingManualEventsForStateExit(events, exitedState, remainingActiveStates = []) {
+  if (!events?.length || !exitedState) return events;
+  const active = new Set(remainingActiveStates);
+  return events.filter((entry) => {
+    if (entry.sourceState) return entry.sourceState !== exitedState;
+    const candidates = entry.possibleSourceStates || [];
+    return !candidates.length || candidates.some((state) => active.has(state));
+  });
+}
+
 /** The earliest entered invocation wins; other parallel lanes remain tracked
  * without stealing navigation. 'states' MUST be in WebSocket entry order. */
 export function firstActiveSubMachine(model, states, parallelKeyFilter = null) {

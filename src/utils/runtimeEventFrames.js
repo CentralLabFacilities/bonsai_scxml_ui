@@ -230,6 +230,15 @@ export function appendRuntimeEvent(previous, message, maxFrames = 5000) {
     active.clear();
     manualReadyStates.clear();
   }
+  // These states are identified by the exact invocation-scoped SCXML model
+  // from a confirmed transition leaving their Parallel. This is not inferred
+  // from a completion-event name or from an empty lane snapshot.
+  if (type === "transition" && Array.isArray(message.cancelledParallelStates)) {
+    for (const state of message.cancelledParallelStates) {
+      active.delete(String(state));
+      manualReadyStates.delete(String(state));
+    }
+  }
   if (type === "state_entered" && data.state) {
     // A subsequent invocation of the same state runs again.
     manualReadyStates.delete(String(data.state));

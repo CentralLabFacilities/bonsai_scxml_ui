@@ -30,7 +30,7 @@ import { Button, InlineFeedback, TextInput } from "../ui/index.js";
 import { useBonsaiRuntimeSocket } from "../../hooks/editor/useBonsaiRuntimeSocket.js";
 import { emittedRuntimeEventName, emittingRuntimeState, runtimePayload } from "../../utils/runtimeEventFrames.js";
 import { matchesLoadedInitial, initialWorkflowStateIds } from "../../utils/runtimeWorkflowIdentity.js";
-import { getManualRuntimeEvents } from "../../utils/runtimeLiveValues.js";
+import { getManualRuntimeEvents, resolveManualEventInput } from "../../utils/runtimeLiveValues.js";
 import {
   runtimeConnectionNeedsStatusRefresh,
   shouldReplaceControlStatusBaseline,
@@ -38,7 +38,13 @@ import {
 } from "../../utils/runtimeControlRecovery.js";
 import { runtimeControlAvailability, runtimeBadgeStatus, isRuntimeInitializedForStart } from "../../utils/runtimeControlAvailability.js";
 import { findDuplicateSubmachineStateName } from "../../utils/stateNameValidation.js";
-import { historyLaneForIndex, isConfirmedStopped, mayStartAfterStop, RUNTIME_STOP_COOLDOWN_MS } from "../../utils/runtimeRunLifecycle.js";
+import { isConfirmedStopped, isStaleRunStopEvent } from "../../utils/runtimeRunLifecycle.js";
+import {
+  consumePendingManualEventsForDispatch,
+  possibleRuntimeSourcesForSkillEvent,
+  prunePendingManualEventsForParallelExit,
+  prunePendingManualEventsForStateExit,
+} from "../../utils/runtimeParallelContexts.js";
 
 export default function RuntimeCommander({
   isOpen,
@@ -62,6 +68,9 @@ export default function RuntimeCommander({
   runtimeParallelViews = [],
   runtimeLaneTimelineIndices = new Map(),
   runtimeExitedParallelKeys = [],
+  classifyRuntimeParallelExit,
+  runtimeParallelKeysForPendingState,
+  runtimeParallelKeysForContainerExit,
   onRequestRuntimeFocus,
   focusSuspensionRequest = 0,
   focusResumeRequest = 0,
@@ -105,9 +114,44 @@ export default function RuntimeCommander({
   const [automaticEnabled, setAutomaticEnabled] = useState(true);
   const manualModeRef = useRef(false);
   const pendingSkillEventsRef = useRef([]);
+  // WebSocket state_entered -> send can be delivered in one React batch. The
+  // latest React render's snapshot/parallelViews may not contain the emitter
+  // yet. Use the event-ordered observations for pending-event provenance.
+  const observedRuntimeStatesRef = useRef(new Set());
+  const exitedRuntimeStatesRef = useRef(new Set());
+  const hasObservedRuntimeStatesRef = useRef(false);
   const replacePendingSkillEvents = (events) => {
     pendingSkillEventsRef.current = events;
     setPendingSkillEvents(events);
+  };
+  const traceManualEvents = (stage, details = {}) => {
+    // Off by default: do not allocate history or add render work in normal Run.
+    if (typeof window === "undefined" || window.BONSAI_MANUAL_DEBUG !== true) return;
+    const target = window;
+    const entries = target.__BONSAI_MANUAL_TRACE_ENTRIES__ || (target.__BONSAI_MANUAL_TRACE_ENTRIES__ = []);
+    // Only record explicit runtime identities/control states, never arbitrary
+    // WebSocket payloads (which can contain slot/parameter values).
+    const entry = { id: (target.__BONSAI_MANUAL_TRACE_ID__ = (target.__BONSAI_MANUAL_TRACE_ID__ || 0) + 1),
+      at: new Date().toISOString(), stage, ...details };
+    entries.push(entry);
+    if (entries.length > 600) entries.splice(0, entries.length - 600);
+    if (!target.__BONSAI_MANUAL_TRACE__) target.__BONSAI_MANUAL_TRACE__ = {
+      json: () => JSON.stringify(target.__BONSAI_MANUAL_TRACE_ENTRIES__ || [], null, 2),
+      clear: () => { target.__BONSAI_MANUAL_TRACE_ENTRIES__ = []; target.__BONSAI_MANUAL_TRACE_ID__ = 0; },
+      download: () => {
+        const blob = new Blob([target.__BONSAI_MANUAL_TRACE__.json()], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "bonsai-manual-events-trace.json";
+        document.body.append(link);
+        try { link.click(); } finally {
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+      },
+    };
+    console.debug(`[Bonsai manual #${entry.id}] ${stage}`, details);
   };
   const eventManuallyEditedRef = useRef(false);
   const [error, setError] = useState("");
@@ -180,10 +224,10 @@ export default function RuntimeCommander({
   // A delayed `started` event from an earlier execution must never create a
   // fresh Run. Only the Start button arms a new execution acceptance window.
   const startIssuedRef = useRef(false);
-  const [stopCooldownUntil, setStopCooldownUntil] = useState(0);
-  // The cooldown remains in force even if the engine returns to INITIALIZED
-  // before the one-second safety interval has elapsed.
-  const [stopCooldownActive, setStopCooldownActive] = useState(false);
+  const acceptedStartSequenceRef = useRef(null);
+  // Only confirmed STOPPED can end a Run. Afterwards, observe the engine's
+  // readiness directly instead of imposing a fixed delay before Start.
+  const stoppedAtRef = useRef(0);
   const [stopPending, setStopPending] = useState(false);
   const stopRequestAtRef = useRef(0);
   const stopFailureNotifiedRef = useRef(false);
@@ -202,20 +246,12 @@ export default function RuntimeCommander({
     }, Math.max(0, 10000 - elapsed));
     return () => clearTimeout(timeout);
   }, [stopPending]);
-  useEffect(() => {
-    if (!stopCooldownUntil) return undefined;
-    const wait = Math.max(0, stopCooldownUntil - Date.now());
-    const timer = setTimeout(() => setStopCooldownActive(false), wait);
-    return () => clearTimeout(timer);
-  }, [stopCooldownUntil]);
   const confirmStopped = (recordedEvent = null) => {
     const firstConfirmation = !stopConfirmedRef.current;
     if (firstConfirmation) {
       stopConfirmedRef.current = true;
       stopFailureNotifiedRef.current = false;
-      const until = Date.now() + RUNTIME_STOP_COOLDOWN_MS;
-      setStopCooldownUntil(until);
-      setStopCooldownActive(true);
+      stoppedAtRef.current = Date.now();
     }
     // HTTP status has no runtime event sequence. Only synthesize a stop record
     // for a still-owned Run; a later `stopped` WS event upgrades its provenance.
@@ -224,11 +260,17 @@ export default function RuntimeCommander({
     }
     if (!runClosedRef.current && (acceptedRunRef.current || firstConfirmation)) onRuntimeStopRequested?.();
     acceptedRunRef.current = false;
+    observedRuntimeStatesRef.current.clear();
+    exitedRuntimeStatesRef.current.clear();
+    hasObservedRuntimeStatesRef.current = false;
+    replacePendingSkillEvents([]);
     followingRef.current = false;
     observedRunningRef.current = false;
     setIsFollowing(false);
     stopReadyPendingRef.current = false;
-    setStatusRecoveryPending(false);
+    // STOPPED is the termination boundary, but Java may report INITIALIZED
+    // only shortly afterwards. Check lightweight HTTP status until ready.
+    setStatusRecoveryPending(Boolean(!runClosedRef.current && loadedWorkflowRef.current));
     setStopPending(false);
     terminalStopRequestedRef.current = false;
     setTerminalStopPending(false);
@@ -393,7 +435,8 @@ export default function RuntimeCommander({
     setIsRefreshing(true);
     const startedAtVersion = eventVersionRef.current;
     try {
-      const statusOnly = stopReadyPendingRef.current;
+      const statusOnly = stopReadyPendingRef.current ||
+        (stopConfirmedRef.current && isConfirmedStopped(snapshot?.status));
       const next = statusOnly
         ? { status: await getWebCommanderStatus(request.controller.signal), currentStates: [], stateIds: [], transitions: [], checkedAt: Date.now() }
         : await getWebCommanderSnapshot(request.controller.signal);
@@ -414,7 +457,8 @@ export default function RuntimeCommander({
       if (isConfirmedStopped(next.status)) confirmStopped();
       const retryStoppedStatus = stopReadyPendingRef.current && ["RUNNING", "PAUSED", "LOADING"].includes(next.status);
       stopReadyPendingRef.current = retryStoppedStatus;
-      setStatusRecoveryPending(retryStoppedStatus || shouldRetryControlStatusSnapshot(next));
+      setStatusRecoveryPending(retryStoppedStatus || shouldRetryControlStatusSnapshot(next) ||
+        (stopConfirmedRef.current && isConfirmedStopped(next.status) && Boolean(loadedWorkflowRef.current) && !runClosedRef.current));
       if (followingRef.current && ["RUNNING", "PAUSED"].includes(next.status)) observedRunningRef.current = true;
       else if (followingRef.current && observedRunningRef.current) {
         followingRef.current = false;
@@ -485,26 +529,24 @@ export default function RuntimeCommander({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shouldObserve]);
 
-  // After a confirmed Stop the engine may transition to INITIALIZED before
-  // Start becomes legal again. Reconcile its status when cooldown expires;
-  // do not alter the retained historical Run timeline.
-  useEffect(() => {
-    if (!isOpen || !stopCooldownUntil || stopCooldownActive || !shouldObserve) return;
-    void refreshStatus();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stopCooldownActive, stopCooldownUntil, isOpen]);
-
-  // The HTTP API may recover after the WebSocket handshake. A missed first
-  // status request must not leave Load/Start disabled until manual refresh.
+  // Recheck lightweight status promptly after confirmed STOPPED; Java can
+  // return to INITIALIZED asynchronously. No arbitrary cooldown or full
+  // state/transition snapshot is necessary to detect Start readiness.
   useEffect(() => {
     if (!shouldObserve || !statusRecoveryPending) return undefined;
+    const afterStop = stopConfirmedRef.current && isConfirmedStopped(snapshot?.status);
     const timer = setInterval(() => {
+      if (afterStop && Date.now() - stoppedAtRef.current > 8000) {
+        // Do not poll indefinitely if the engine remains STOPPED. The manual
+        // Reconnect control still permits another explicit status refresh.
+        setStatusRecoveryPending(false);
+        return;
+      }
       if (!readRef.current && !operationRef.current) void refreshStatus();
-    }, 2000);
+    }, afterStop ? 400 : 2000);
     return () => clearInterval(timer);
-    // The interval must not restart on each status update or runtime event.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shouldObserve, statusRecoveryPending]);
+  }, [shouldObserve, statusRecoveryPending, snapshot?.status]);
 
   const {
     connection: eventConnection,
@@ -519,19 +561,148 @@ export default function RuntimeCommander({
       // user explicitly ended. In particular, it must not reopen Assignments.
       if (runClosedRef.current && (message.type !== "status" || !isOpen)) return;
       const payload = runtimePayload(message);
+      const stopNotification = message.type === "stopped" ||
+        (message.type === "status" && isConfirmedStopped(payload.value));
+      if (stopNotification && (startIssuedRef.current ||
+        isStaleRunStopEvent(message, acceptedStartSequenceRef.current))) {
+        // Ignore late stop records from the previous run; a fresh HTTP
+        // readiness check, not a timer, determines when another Start is safe.
+        return;
+      }
       eventVersionRef.current += 1;
       const emittedEvent = emittedRuntimeEventName(message);
+      let explicitParallelCancelledStates = [];
+      if (acceptedRunRef.current && message.type === "state_entered" && payload.state) {
+        observedRuntimeStatesRef.current.add(String(payload.state));
+        exitedRuntimeStatesRef.current.delete(String(payload.state));
+        hasObservedRuntimeStatesRef.current = true;
+      } else if (acceptedRunRef.current && message.type === "state_exited" && payload.state) {
+        observedRuntimeStatesRef.current.delete(String(payload.state));
+        exitedRuntimeStatesRef.current.add(String(payload.state));
+        hasObservedRuntimeStatesRef.current = true;
+        const exitedContainerKeys = runtimeParallelKeysForContainerExit?.(String(payload.state)) || [];
+        if (exitedContainerKeys.length) {
+          explicitParallelCancelledStates = [...new Set([
+            ...observedRuntimeStatesRef.current,
+            ...(snapshot?.currentStates || []),
+            ...pendingSkillEventsRef.current.flatMap((entry) => [entry.sourceState, ...(entry.possibleSourceStates || [])]).filter(Boolean),
+          ])].filter((state) => (runtimeParallelKeysForPendingState?.(state, "", []) || [])
+            .some((key) => exitedContainerKeys.includes(key)));
+          const cancelled = new Set(explicitParallelCancelledStates);
+          for (const state of cancelled) {
+            observedRuntimeStatesRef.current.delete(state);
+            exitedRuntimeStatesRef.current.add(state);
+          }
+          setLastSentEvent("");
+          if (cancelled.size) setSnapshot((current) => current ? {
+            ...current,
+            currentStates: (current.currentStates || []).filter((state) => !cancelled.has(state)),
+          } : current);
+        }
+        const remaining = prunePendingManualEventsForParallelExit(
+          prunePendingManualEventsForStateExit(
+            pendingSkillEventsRef.current, String(payload.state), [...observedRuntimeStatesRef.current],
+          ), exitedContainerKeys, runtimeParallelKeysForPendingState,
+        );
+        if (remaining.length !== pendingSkillEventsRef.current.length) {
+          traceManualEvents("state-exit-pruned", {
+            state: payload.state, exitedContainerKeys,
+            removed: pendingSkillEventsRef.current.filter((entry) => !remaining.includes(entry)),
+          });
+          replacePendingSkillEvents(remaining);
+        } else if (pendingSkillEventsRef.current.length) {
+          traceManualEvents("state-exit-no-ready-match", {
+            state: payload.state, exitedContainerKeys, pending: pendingSkillEventsRef.current,
+          });
+        }
+      }
+      if (["started", "state_entered", "send", "send_event", "event_sent", "event_send",
+        "send_dispatched", "scxml_send", "state_exited", "transition"].includes(message.type) || emittedEvent) {
+        traceManualEvents("runtime-frame", {
+          sequence: message.sequence, type: message.type, state: payload.state || "",
+          source: payload.source || payload.sourceState || "", target: payload.target || "",
+          event: emittedEvent || payload.event || "", acceptedRun: acceptedRunRef.current,
+          manualSelected: manualModeRef.current, automaticSelected: !manualModeRef.current,
+          observedStates: [...observedRuntimeStatesRef.current],
+          knownExitedStates: [...exitedRuntimeStatesRef.current].slice(-20),
+          pendingReady: pendingSkillEventsRef.current.map((item) => ({ name: item.name, sourceState: item.sourceState })),
+        });
+      }
+      // A real transition leaving a Parallel cancels the OTHER lanes too.
+      // Handle it directly from the recorded event: a subsequent state entry
+      // may arrive in the same React batch and hide a transient exit frame.
+      const parallelExit = message.type === "transition" && acceptedRunRef.current
+        ? classifyRuntimeParallelExit?.(payload, [
+            ...(hasObservedRuntimeStatesRef.current
+              ? [...observedRuntimeStatesRef.current]
+              : [...(snapshot?.currentStates || []), ...runtimeParallelViews.flatMap((view) => view.lanes.flatMap((lane) => lane.states || []))]),
+            ...pendingSkillEventsRef.current.flatMap((entry) => [entry.sourceState, ...(entry.possibleSourceStates || [])]).filter(Boolean),
+          ])
+        : null;
+      if (message.type === "transition" && pendingSkillEventsRef.current.length) {
+        traceManualEvents("transition-classification", {
+          sequence: message.sequence, source: payload.source, target: payload.target,
+          exitedParallelKeys: parallelExit?.exitedParallelKeys || [],
+          pending: pendingSkillEventsRef.current,
+        });
+      }
+      if (parallelExit?.exitedParallelKeys?.length) {
+        for (const state of parallelExit.cancelledStates) {
+          observedRuntimeStatesRef.current.delete(state);
+          exitedRuntimeStatesRef.current.add(state);
+        }
+        const remaining = prunePendingManualEventsForParallelExit(
+          pendingSkillEventsRef.current, parallelExit.exitedParallelKeys,
+          runtimeParallelKeysForPendingState,
+        );
+        if (remaining.length !== pendingSkillEventsRef.current.length) {
+          traceManualEvents("parallel-exit-pruned", {
+            keys: parallelExit.exitedParallelKeys,
+            removed: pendingSkillEventsRef.current.filter((entry) => !remaining.includes(entry)),
+          });
+          replacePendingSkillEvents(remaining);
+        }
+        // A prior sent-event marker is no longer relevant to this exited
+        // invocation. Preserve unrelated pending events from other scopes.
+        setLastSentEvent("");
+        eventRef.current = null;
+        if (parallelExit.cancelledStates.length) {
+          const cancelled = new Set(parallelExit.cancelledStates);
+          setSnapshot((current) => current ? {
+            ...current,
+            currentStates: (current.currentStates || []).filter((state) => !cancelled.has(state)),
+          } : current);
+        }
+      }
       if (emittedEvent && manualModeRef.current && acceptedRunRef.current) {
         // Keep all distinct outstanding skill completion events. The event
         // bus may publish concurrent sends from separate Parallel lanes.
-        const observed = new Set([
-          ...(snapshot?.currentStates || []),
-          ...(runtimeTimeline?.watching === false ? [] : runtimeParallelViews.flatMap((view) => view.lanes.flatMap((lane) => lane.states || []))),
-        ]);
-        const sourceState = emittingRuntimeState(message, [...observed]) || "";
+        // Once this run has observed state-entered/state-exited events, avoid
+        // the stale React snapshot. A cancelled lane may still be present in
+        // that snapshot until the next React commit.
+        const observed = hasObservedRuntimeStatesRef.current
+          ? [...observedRuntimeStatesRef.current]
+          : [...new Set([
+              ...(snapshot?.currentStates || []),
+              ...(runtimeTimeline?.watching === false ? [] : runtimeParallelViews.flatMap((view) => view.lanes.flatMap((lane) => lane.states || []))),
+            ])];
+        const sourceState = emittingRuntimeState(message, observed) || "";
+        const possibleSourceStates = possibleRuntimeSourcesForSkillEvent(emittedEvent, observed);
+        const parallelKeys = runtimeParallelKeysForPendingState?.(sourceState, emittedEvent, observed) || [];
         const entries = pendingSkillEventsRef.current;
-        if (!entries.some((entry) => entry.name === emittedEvent && entry.sourceState === sourceState)) {
-          replacePendingSkillEvents([...entries, { name: emittedEvent, sourceState }]);
+        // Only a recorded exit (or confirmed Parallel cancellation) proves
+        // this emitter is gone. A missing entry is NOT an exit: events can be
+        // dropped by the transport or arrive during reconnection.
+        const explicitlyExitedSource = String(payload.sourceState || payload.state || "");
+        if (explicitlyExitedSource && exitedRuntimeStatesRef.current.has(explicitlyExitedSource)) {
+          traceManualEvents("send-ignored-exited-source", { event: emittedEvent, sourceState: explicitlyExitedSource });
+        } else if (!entries.some((entry) => entry.name === emittedEvent && entry.sourceState === sourceState)) {
+          const pending = { name: emittedEvent, sourceState, parallelKeys, possibleSourceStates };
+          traceManualEvents("send-ready", {
+            sequence: message.sequence, pending, observed,
+            unresolved: !sourceState && !parallelKeys.length && !possibleSourceStates.length,
+          });
+          replacePendingSkillEvents([...entries, pending]);
         }
         // A newly emitted event does not overwrite an active typed filter.
       }
@@ -559,6 +730,8 @@ export default function RuntimeCommander({
           return;
         }
         acceptedRunRef.current = true;
+        acceptedStartSequenceRef.current = Number.isFinite(Number(message.sequence))
+          ? Number(message.sequence) : null;
         startIssuedRef.current = false;
         stopConfirmedRef.current = false;
         setRuntimeNotice("");
@@ -597,7 +770,8 @@ export default function RuntimeCommander({
           currentStates: current?.currentStates || [],
           checkedAt: Date.now(),
         }));
-        setStatusRecoveryPending(reportedStatus === "LOADING");
+        setStatusRecoveryPending(reportedStatus === "LOADING" ||
+          (stopConfirmedRef.current && isConfirmedStopped(reportedStatus) && Boolean(loadedWorkflowRef.current) && !runClosedRef.current));
       } else if (acceptedRunRef.current && (message.type === "state_entered" || message.type === "state_exited")) {
         setSnapshot((current) => {
           const states = new Set(current?.currentStates || []);
@@ -623,7 +797,18 @@ export default function RuntimeCommander({
       if (acceptedRunRef.current) {
         // Keep manual-mode context with this event so the timeline can stop
         // only the emitting skill's ring without changing SCXML active states.
-        onRuntimeEvent?.(emittedEvent ? { ...message, manualMode: manualModeRef.current } : message);
+        // The timeline uses this proven cancellation to clear cancelled
+        // siblings' ready/running decoration without waiting for a possibly
+        // delayed series of state_exited notifications.
+        const cancelledParallelStates = [
+          ...(parallelExit?.cancelledStates || []), ...explicitParallelCancelledStates,
+        ];
+        const eventForTimeline = cancelledParallelStates.length
+          ? { ...message, cancelledParallelStates }
+          : message;
+        onRuntimeEvent?.(emittedEvent
+          ? { ...eventForTimeline, manualMode: manualModeRef.current }
+          : eventForTimeline);
       } else if (stopConfirmedRef.current && message.type === "stopped" && !runClosedRef.current) {
         // Upgrade a status-derived stop snapshot when the real event arrives.
         onRuntimeEvent?.(message);
@@ -714,6 +899,9 @@ export default function RuntimeCommander({
     setIsFollowing(false);
     setTerminalStopPending(false);
     setQueuedLoad(false);
+    observedRuntimeStatesRef.current.clear();
+    exitedRuntimeStatesRef.current.clear();
+    hasObservedRuntimeStatesRef.current = false;
     replacePendingSkillEvents([]);
     setOptionsOpen(false);
     setDiagnosticsPopupOpen(false);
@@ -764,7 +952,8 @@ export default function RuntimeCommander({
   // Never offer exit tokens from a manually scrubbed historical snapshot.
   const currentStates = snapshot?.currentStates || [];
   const manualMode = !automaticEnabled;
-  const liveParallelViews = runtimeTimeline?.watching === false ? [] : runtimeParallelViews;
+  const liveParallelViews = runtimeTimeline?.watching === false ? []
+    : runtimeParallelViews.filter((view) => !view.exiting && !runtimeExitedParallelKeys.includes(view.key));
   const allActiveStates = [...new Set([
     ...currentStates,
     ...liveParallelViews.flatMap((view) => view.lanes.flatMap((lane) => lane.states || [])),
@@ -780,38 +969,11 @@ export default function RuntimeCommander({
       manualEvents.push({ value: entry.name, label: entry.name });
     }
   }
-  useEffect(() => {
-    if (runtimeTimeline?.watching || runtimeTimeline?.index == null) return;
-    // Keep selection tied to the viewed historical event (including direct
-    // clicks in Run Assignments); a global status event selects Overview.
-    const next = historyLaneForIndex(runtimeLaneTimelineIndices, runtimeTimeline.index);
-    if (parallelFocus?.parallelKey === next?.parallelKey && parallelFocus?.laneId === next?.laneId) return;
-    setParallelFocus(next);
-    displayOptionsRef.current.parallelFocus = next;
-    onExecutionUpdate?.({
-      workflow: loadedWorkflowRef.current, following: followingRef.current,
-      followCamera: followCameraRef.current, ...displayOptionsRef.current,
-    });
-    // An Assignments-panel click may have requested the camera using the old
-    // lane before the Run selection updated. Refocus the same historical
-    // snapshot with its newly established owner (never a future event).
-    if (followCameraRef.current && runtimeTimeline.frames[runtimeTimeline.index]?.kind !== "stop") {
-      onRuntimeFocusSnapshot?.(runtimeTimeline.index, {
-        preserveAutofocus: true, focusTarget: next,
-      });
-    }
-  // Deliberately keyed by selected event, not by changing parallel views.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runtimeTimeline?.index, runtimeTimeline?.watching]);
+  // Timeline events never select a lane. Only clicking a compact lane row
+  // changes parallelFocus; history seeking preserves that explicit choice.
   const selectedLane = liveParallelViews.flatMap((view) => view.lanes)
     .find((lane) => lane.id === parallelFocus?.laneId);
-  const seekHistorySnapshot = (index, laneNavigation = false) => {
-    if (!laneNavigation && Number.isInteger(index)) {
-      const selected = historyLaneForIndex(runtimeLaneTimelineIndices, index);
-      setParallelFocus(selected);
-      displayOptionsRef.current.parallelFocus = selected;
-      publishOptions({ parallelFocus: selected });
-    }
+  const seekHistorySnapshot = (index) => {
     onRuntimeSeek?.(index);
   };
   const historyLaneIndices = parallelFocus
@@ -829,9 +991,14 @@ export default function RuntimeCommander({
   const selectedLaneStates = new Set(selectedLane?.states || []);
   const laneReady = observedReady.find((entry) => entry.sourceState && selectedLaneStates.has(entry.sourceState));
   const laneConfiguredEvents = getManualRuntimeEvents(loadedWorkflow, [...selectedLaneStates]);
-  const defaultManualEvent = laneReady?.name || laneConfiguredEvents[0]?.value || observedReady[0]?.name || manualEvents[0]?.value || "";
-  // Typing is always allowed; an empty input defaults to the followed lane.
-  const selectedEventName = eventName.trim() || defaultManualEvent;
+  const readyDefault = laneReady?.name || observedReady[0]?.name || "";
+  const defaultManualEvent = readyDefault || laneConfiguredEvents[0]?.value || manualEvents[0]?.value || "";
+  // Ready events appear as the input's actual value, not only as a placeholder.
+  // Never overwrite a user-entered filter or explicit dropdown selection.
+  const { displayValue: displayedEventName, selectedEventName } = resolveManualEventInput(
+    eventName, eventManuallyEditedRef.current, manualMode ? readyDefault : "", defaultManualEvent,
+  );
+  const eventFieldReady = manualMode && readyEventNames.has(selectedEventName);
   const orderedManualEvents = [...manualEvents].sort((a, b) => {
     const rank = (item) => item.value === defaultManualEvent ? 0 : readyEventNames.has(item.value) ? 1 : 2;
     return rank(a) - rank(b);
@@ -839,6 +1006,40 @@ export default function RuntimeCommander({
   const filteredManualEvents = orderedManualEvents.filter((entry) =>
     entry.value.toLowerCase().includes(eventName.trim().toLowerCase()),
   );
+  const noEventChoices = manualMode && acceptedRunRef.current && !manualEvents.length;
+  const noEventChoiceSignatureRef = useRef("");
+  useEffect(() => {
+    if (!noEventChoices || typeof window === "undefined" || window.BONSAI_MANUAL_DEBUG !== true) {
+      noEventChoiceSignatureRef.current = "";
+      return;
+    }
+    // A millisecond-long skill may enter, send, and exit between two paints.
+    // Separate no observed SEND from a SEND that was pruned, and distinguish
+    // these from missing event definitions for a sourced child SCXML.
+    const signature = JSON.stringify({
+      active: allActiveStates, ready: pendingSkillEvents.map((item) => item.name),
+      snapshotStatus: snapshot?.status, tab: loadedWorkflow?.id,
+    });
+    if (signature === noEventChoiceSignatureRef.current) return;
+    noEventChoiceSignatureRef.current = signature;
+    const recentState = runtimeTimeline?.lastEvent?.state || "";
+    const openTabs = getTabsSnapshot?.() || [];
+    traceManualEvents("picker.no-event-choices", {
+      status: snapshot?.status || "", activeStates: allActiveStates,
+      loadedRootTab: loadedWorkflow?.id || "", rootSkillCount: (loadedWorkflow?.nodes || [])
+        .filter((node) => node.type === "custom" || node.type === "submachine").length,
+      openTabs: openTabs.map((tab) => ({
+        id: tab.id,
+        recentStateSuggestions: getManualRuntimeEvents(tab, recentState ? [recentState] : [])
+          .map((option) => option.value),
+      })),
+      readyEvents: pendingSkillEvents.map((item) => item.name),
+      lastSentEvent, lastRecordedEvent: runtimeTimeline?.lastEvent?.type || "",
+      lastRecordedState: recentState,
+    });
+  // Only the signature of meaningful picker input should produce diagnostics.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noEventChoices, allActiveStates.join("\0"), pendingSkillEvents, snapshot?.status, loadedWorkflow?.id]);
 
   const execute = async (action, enabled) => {
     if (operationRef.current || browseRef.current || !ownerRef.current) {
@@ -860,10 +1061,6 @@ export default function RuntimeCommander({
     }
     if (action === "load" && ["RUNNING", "PAUSED"].includes(snapshot?.status)) {
       setError("Stop the running state machine before loading another configuration.");
-      return;
-    }
-    if (action === "start" && (stopCooldownActive || !mayStartAfterStop(Date.now(), stopCooldownUntil))) {
-      setError("Wait one second after confirmed Stop before starting again.");
       return;
     }
     if (action === "start" && (
@@ -940,6 +1137,9 @@ export default function RuntimeCommander({
         eventManuallyEditedRef.current = false;
         setEventName("");
         setLastSentEvent("");
+        observedRuntimeStatesRef.current.clear();
+        exitedRuntimeStatesRef.current.clear();
+        hasObservedRuntimeStatesRef.current = false;
         replacePendingSkillEvents([]);
         setSnapshot(null);
         setStatusError("");
@@ -1031,22 +1231,24 @@ export default function RuntimeCommander({
         const body =
           action === "fire_event" ? selectedEventName : action === "stop_events" ? JSON.stringify(enabled) : undefined;
         if (action === "fire_event" && !body) throw new Error("Enter a transition event first.");
+        // Capture the Ready occurrences before awaiting HTTP. An old skill and
+        // its successor can emit the same global SCXML event while this request
+        // is in flight; a later acknowledgement must not consume the new one.
+        const dispatchedReady = action === "fire_event"
+          ? pendingSkillEventsRef.current.filter((entry) => entry.name === body)
+          : [];
         if (action === "start") {
-          // A failed-load override bypasses the usual post-Load reset of
-          // automatic event forwarding. Restore that default explicitly.
-          if (loadSucceeded === false && failedLoadInitialized) {
-            await requestWebCommander("stop_events", {
-              method: "POST", body: "true", signal: operation.controller.signal,
-            });
-            if (ownerRef.current !== owner || operation.controller.signal.aborted || runClosedRef.current) return;
-          }
           // A new run starts with whole-Parallel focus, not an old lane lock.
           setParallelFocus(null);
           displayOptionsRef.current.parallelFocus = null;
           stopReadyPendingRef.current = false;
           stopConfirmedRef.current = false;
+          acceptedStartSequenceRef.current = null;
           setTimelineExpanded(false);
           setLastSentEvent("");
+          observedRuntimeStatesRef.current.clear();
+          exitedRuntimeStatesRef.current.clear();
+          hasObservedRuntimeStatesRef.current = false;
           replacePendingSkillEvents([]);
           terminalStopRequestedRef.current = false;
           setTerminalStopPending(false);
@@ -1054,6 +1256,19 @@ export default function RuntimeCommander({
           // Complete the all-slot baseline before the engine can enter its
           // initial state. Missing Memory WebSupport does not block Start.
           await onBeforeRuntimeStart?.();
+          if (ownerRef.current !== owner || operation.controller.signal.aborted || runClosedRef.current) return;
+          // A successful Load resets the engine's default to automatic ON,
+          // while WebCommander/Java may reset controls at initialization.
+          // Reassert the explicitly selected mode immediately BEFORE Start,
+          // including when Load succeeded only with an initialized status.
+          // Do not begin executing if the requested mode cannot be applied.
+          traceManualEvents("start.apply-event-mode", { manualSelected: manualModeRef.current });
+          await requestWebCommander("stop_events", {
+            method: "POST",
+            body: JSON.stringify(!manualModeRef.current),
+            signal: operation.controller.signal,
+          });
+          traceManualEvents("start.event-mode-acknowledged", { manualSelected: manualModeRef.current });
           if (ownerRef.current !== owner || operation.controller.signal.aborted || runClosedRef.current) return;
         }
         sent = true;
@@ -1064,17 +1279,25 @@ export default function RuntimeCommander({
         if (action === "stop_events" && enabled) {
           const pendingNames = [...new Set(pendingSkillEventsRef.current.map((entry) => entry.name))];
           for (const pending of pendingNames) {
+            const dispatched = pendingSkillEventsRef.current.filter((entry) => entry.name === pending);
             await requestWebCommander("fire_event", {
               method: "POST", body: pending, signal: operation.controller.signal,
             });
             if (ownerRef.current !== owner || operation.controller.signal.aborted) return;
             eventRef.current = { name: pending, sentAt: Date.now() };
             setLastSentEvent(pending);
-            replacePendingSkillEvents(pendingSkillEventsRef.current.filter((entry) => entry.name !== pending));
+            replacePendingSkillEvents(consumePendingManualEventsForDispatch(
+              pendingSkillEventsRef.current, dispatched,
+            ));
           }
         }
         const controlSentAt = performance.now();
         await requestWebCommander(action, { method: "POST", body, signal: operation.controller.signal });
+        if (action === "start" || action === "stop_events") {
+          traceManualEvents("control.acknowledged", {
+            action, manualSelected: action === "stop_events" ? !enabled : manualModeRef.current,
+          });
+        }
         if (action === "stop" && performance.now() - controlSentAt > 1500) {
           console.info(`[Bonsai Runtime] Stop HTTP acknowledgement took ${Math.round(performance.now() - controlSentAt)} ms after the request was sent.`);
         }
@@ -1110,7 +1333,15 @@ export default function RuntimeCommander({
         if (action === "fire_event") {
           eventRef.current = { name: body, sentAt: Date.now() };
           setLastSentEvent(body);
-          replacePendingSkillEvents(pendingSkillEventsRef.current.filter((entry) => entry.name !== body));
+          const remaining = consumePendingManualEventsForDispatch(
+            pendingSkillEventsRef.current, dispatchedReady,
+          );
+          traceManualEvents("manual-send-acknowledged", {
+            event: body,
+            dispatchedReady: dispatchedReady.map((entry) => ({ name: entry.name, sourceState: entry.sourceState })),
+            remainingReady: remaining.map((entry) => ({ name: entry.name, sourceState: entry.sourceState })),
+          });
+          if (remaining !== pendingSkillEventsRef.current) replacePendingSkillEvents(remaining);
           eventManuallyEditedRef.current = false;
           setEventName("");
           setEventMenuOpen(false);
@@ -1135,7 +1366,8 @@ export default function RuntimeCommander({
             const retryStoppedStatus = !stopConfirmedRef.current && !isConfirmedStopped(status);
             stopReadyPendingRef.current = retryStoppedStatus;
             setStopPending(retryStoppedStatus);
-            setStatusRecoveryPending(retryStoppedStatus);
+            setStatusRecoveryPending(retryStoppedStatus ||
+              (stopConfirmedRef.current && isConfirmedStopped(status) && Boolean(loadedWorkflowRef.current) && !runClosedRef.current));
           }
         } else {
           await refreshStatus();
@@ -1231,10 +1463,9 @@ export default function RuntimeCommander({
     failedLoadInitialized,
     replayActive,
     httpConnected,
-    stopCooldownActive,
   });
   const canLoad = availability.canLoad;
-  const canStart = availability.canStart && mayStartAfterStop(Date.now(), stopCooldownUntil);
+  const canStart = availability.canStart;
   const reconnectControls = () => {
     setRuntimeNotice("");
     setStatusRecoveryPending(true);
@@ -1448,17 +1679,6 @@ export default function RuntimeCommander({
                 {loadedWorkflow?.fileName || workflowTab?.fileName || workflowTab?.title || "No workflow open"}
               </span>
             </div>
-            {manualMode && (pendingSkillEvents.length > 0 || lastSentEvent) && (
-              <span
-                className="runtime-commander-last-sent"
-                title={pendingSkillEvents.length ? "Unsent events emitted by active skills" : `Last manually sent event: ${lastSentEvent}`}
-              >
-                {pendingSkillEvents.length ? "Ready:" : "Sent:"}{" "}
-                <strong>{pendingSkillEvents.length
-                  ? [...new Set(pendingSkillEvents.map((entry) => entry.name))].join(", ")
-                  : lastSentEvent}</strong>
-              </span>
-            )}
             <span className={`runtime-commander-status-pill ${statusTone}`} role="status" aria-live="polite">
               <span className="runtime-commander-status-dot" />
               {statusLabel}
@@ -1617,7 +1837,7 @@ export default function RuntimeCommander({
                     <button
                       type="button"
                       disabled={!canGoPrevious}
-                      onClick={() => seekHistorySnapshot(previousHistoryIndex, true)}
+                      onClick={() => seekHistorySnapshot(previousHistoryIndex)}
                     >
                       <FiSkipBack /> Previous
                     </button>
@@ -1629,7 +1849,7 @@ export default function RuntimeCommander({
                     <button
                       type="button"
                       disabled={!canGoNext}
-                      onClick={() => seekHistorySnapshot(nextHistoryIndex, true)}
+                      onClick={() => seekHistorySnapshot(nextHistoryIndex)}
                     >
                       Next <FiSkipForward />
                     </button>
@@ -1733,7 +1953,8 @@ export default function RuntimeCommander({
             <div className="runtime-commander-event-entry" ref={eventPickerRef}>
               <TextInput
                 id={`${id}-manual-event`}
-                value={eventName}
+                value={displayedEventName}
+                className={eventFieldReady ? "runtime-commander-event-ready" : ""}
                 onFocus={() => setEventMenuOpen(true)}
                 onChange={(event) => {
                   eventManuallyEditedRef.current = true;

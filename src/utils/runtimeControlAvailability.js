@@ -16,7 +16,6 @@ export function runtimeControlAvailability({
   failedLoadInitialized = false,
   replayActive = false,
   httpConnected = null,
-  stopCooldownActive = false,
 } = {}) {
   const running = ["RUNNING", "PAUSED"].includes(status);
   const loading = status === "LOADING";
@@ -36,8 +35,7 @@ export function runtimeControlAvailability({
   } else if (browsing) {
     startReason = "Selecting a configuration file.";
   } else {
-    if (stopCooldownActive) startReason = "Wait one second after confirmed Stop before starting again.";
-    else if (replayActive) startReason = "Close the offline Replay before starting a live state machine.";
+    if (replayActive) startReason = "Close the offline Replay before starting a live state machine.";
     else if (loadSucceeded !== true && !(loadSucceeded === false && failedLoadInitialized))
       startReason = "Load the workflow and confirm the engine is initialized before starting.";
     else if (!connected) startReason = "Runtime event connection is offline. Reconnect before starting.";

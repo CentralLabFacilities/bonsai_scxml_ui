@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { historicalSnapshotCameraNodeIds, historicalCameraNodesVisible, historicalCameraNodesMeasured, inspectedSubMachineSourceMatches, isRuntimeHistoryDebugEnabled, traceRuntimeHistory } from '../runtimeSnapshotNavigation.js';
+import { historicalSnapshotCameraNodeIds, historicalCameraNodesVisible, historicalCameraNodesMeasured, inspectedSubMachineSourceMatches, isRuntimeHistoryDebugEnabled, runtimeSubMachineFocusOffsetY, traceRuntimeHistory } from '../runtimeSnapshotNavigation.js';
 
 const skill = (tabId, nodeId) => ({ tabId, nodeId });
 const child = skill('sub-sm', 'wait-child');
@@ -48,6 +48,29 @@ test('ambiguous or unresolved owner never borrows another tab', () => {
     {kind:'transition',transition:{source:'Wait',target:'Done'}}, null, resolve), []);
   assert.deepEqual(historicalSnapshotCameraNodeIds(null,{kind:'state'},null,resolve),[]);
 });
+test('parent incoming transition into a sub-SM receives the same downward correction as child focus', () => {
+  const visible = new Map([
+    ['previous-skill', {id:'previous-skill', type:'custom'}],
+    ['sub-wrapper', {id:'sub-wrapper', type:'submachine', data:{src:'child.xml'}}],
+  ]);
+  assert.equal(runtimeSubMachineFocusOffsetY(['previous-skill', 'sub-wrapper'], visible, false), 76);
+  assert.equal(runtimeSubMachineFocusOffsetY(['sub-wrapper'], visible, false), 76);
+  // An ordinary transition or skill in the root keeps its original viewport.
+  assert.equal(runtimeSubMachineFocusOffsetY(['previous-skill'], visible, false), 0);
+});
+test('historical wrapper focus and child focus apply the correction only once', () => {
+  const visible = new Map([
+    ['sub-wrapper', {id:'sub-wrapper', type:'submachine'}],
+    ['child-skill', {id:'child-skill', type:'custom'}],
+    ['parallel', {id:'parallel', type:'parallel'}],
+  ]);
+  assert.equal(runtimeSubMachineFocusOffsetY(['sub-wrapper'], visible, false), 76);
+  assert.equal(runtimeSubMachineFocusOffsetY(['child-skill'], visible, true), 76);
+  assert.equal(runtimeSubMachineFocusOffsetY(['sub-wrapper'], visible, true), 76);
+  assert.equal(runtimeSubMachineFocusOffsetY(['parallel'], visible, false), 0);
+  assert.equal(runtimeSubMachineFocusOffsetY(['missing'], visible, false), 0);
+});
+
 test('camera waits until all requested nodes are visible and expanded', () => {
   assert.equal(historicalCameraNodesVisible(['wait-child'],[{id:'wait-child',hidden:true}]),false);
   assert.equal(historicalCameraNodesVisible(['wait-child'],[{id:'wait-child',hidden:false}]),true);
@@ -134,7 +157,7 @@ const modelHarness = {
   traceRuntimeHistory: () => {},
   getActiveParallelViews: () => [],
 };
-runInNewContext(`${resolverSegment}\nthis.resolveLocation = resolveRuntimeSnapshotLocation`, modelHarness);
+runInNewContext(`${resolverSegment}\nthis.resolveLocation = resolveRuntimeSnapshotLocation; this.hasChildState = hasObservedChildRuntimeState`, modelHarness);
 
 const makeHistoryFixture = () => {
   const parent = {id:'root', filePath:'/robot/Workflow_1.xml', nodes:[
@@ -188,4 +211,94 @@ test('a matching child file from a different invocation parent cannot be used fo
   childTab.parentTabId = 'other-root';
   assert.equal(modelHarness.resolveLocation(parent,[parent,childTab],frame)?.openWrapper?.src,
     '${ROBOCUP}/tests/src_test.xml');
+});
+
+
+test('wrapper snapshot and parent-to-sub-SM transition remain in parent even after the child tab is open', () => {
+  const {parent, childTab, baseline} = makeHistoryFixture();
+  parent.nodes.push({id:'wait-parent', type:'custom', data:{fullSkillName:'Wait2#1'}});
+  childTab.fingerprint = JSON.stringify(baseline);
+  for (const tabs of [[parent], [parent, childTab]]) {
+    const wrapper = modelHarness.resolveLocation(parent, tabs, {kind:'state', state:'src_test'});
+    assert.equal(wrapper?.tabId, 'root');
+    assert.equal(wrapper?.nodeId, 'sub-wrapper');
+    const incoming = modelHarness.resolveLocation(parent, tabs, {
+      kind:'transition', transition:{source:'Wait2#1',target:'src_test',event:'Wait2.success'},
+    });
+    assert.equal(incoming?.tabId, 'root');
+    assert.equal(incoming?.nodeId, 'sub-wrapper');
+    const parentSource = modelHarness.resolveLocation(parent, tabs, {state:'Wait2#1'});
+    assert.equal(parentSource?.nodeId, 'wait-parent');
+    const endpoint = modelHarness.resolveLocation(parent, tabs, {state:'src_test'});
+    assert.equal(endpoint?.nodeId, 'sub-wrapper');
+    assert.deepEqual(historicalSnapshotCameraNodeIds(incoming,
+      {kind:'transition',transition:{source:'Wait2#1',target:'src_test'}}, null,
+      (state) => modelHarness.resolveLocation(parent, tabs, {state})),
+    ['wait-parent','sub-wrapper']);
+  }
+});
+
+test('only the first child state enters the child document, not the wrapper snapshot', () => {
+  const {parent, childTab, baseline, frame} = makeHistoryFixture();
+  childTab.fingerprint = JSON.stringify(baseline);
+  assert.equal(modelHarness.resolveLocation(parent, [parent,childTab], frame)?.tabId, 'child');
+  assert.equal(modelHarness.resolveLocation(parent, [parent,childTab], frame)?.nodeId, 'skill-A');
+  const suffix = '#src_test';
+  assert.equal(modelHarness.hasChildState(suffix, ['src_test'], ['src_test'], []), false);
+  assert.equal(modelHarness.hasChildState(suffix, ['src_test'], [], []), false);
+  assert.equal(modelHarness.hasChildState(suffix, ['src_test','slots.SlotIO#A#src_test'], [], []), true);
+  assert.equal(modelHarness.hasChildState(suffix, ['src_test'], ['slots.SlotIO#A#src_test'], []), true);
+  assert.equal(modelHarness.hasChildState(suffix, ['src_test'], ['slots.SlotIO#A#src_test'], ['slots.SlotIO#A#src_test']), false);
+  assert.equal(modelHarness.hasChildState(suffix, ['src_test'], ['slots.SlotIO#A#other'], []), false);
+});
+
+test('Run lane selection changes only through a manual lane click, not timeline seeks', () => {
+  const commander = readFileSync(new URL('../../components/overlays/RuntimeCommander.jsx', import.meta.url), 'utf8');
+  const start = commander.indexOf('  const seekHistorySnapshot = (index) => {');
+  const stop = commander.indexOf('  const historyLaneIndices = parallelFocus', start);
+  assert.ok(start >= 0 && stop > start, 'expected timeline seek owner');
+  const seek = commander.slice(start, stop);
+  const selected = { parallelKey:'parent:parallel', laneId:'lane_1' };
+  const calls = [];
+  const scope = { onRuntimeSeek:(i) => calls.push(i), parallelFocus:selected };
+  runInNewContext(`${seek}\nthis.performSeek = seekHistorySnapshot`, scope);
+  scope.performSeek(3);
+  scope.performSeek(6);
+  assert.deepEqual(calls, [3, 6]);
+  assert.equal(scope.parallelFocus, selected);
+  assert.ok(!seek.includes('setParallelFocus'));
+  const historySync = commander.indexOf('  const next = historyLaneForIndex(');
+  assert.equal(historySync, -1, 'no background effect should auto-select a history lane');
+  assert.match(commander, /onClick=\{\(\) => selectParallelFocus\(selected \? null : \{ parallelKey: view\.key, laneId: lane\.id \}/);
+});
+
+
+test('nested sub-SM wrapper transition remains in its immediate parent document', () => {
+  const root = {id:'root',filePath:'/robot/root.xml',nodes:[
+    {id:'middle-wrapper',type:'submachine',data:{fullSkillName:'middle',src:'middle.xml'}},
+  ]};
+  const middle = {id:'middle',parentTabId:'root',sourcePath:'middle.xml',
+    filePath:'/robot/middle.xml',diskSource:{src:'middle.xml',currentFilePath:'/robot/root.xml'},
+    nodes:[
+      {id:'previous',type:'custom',data:{fullSkillName:'Wait#1'}},
+      {id:'inner-wrapper',type:'submachine',data:{fullSkillName:'inner',src:'inner.xml'}},
+    ],
+    savedFingerprint:JSON.stringify({nodes:[]}),
+  };
+  const inner = {id:'inner',parentTabId:'middle',sourcePath:'inner.xml',
+    filePath:'/robot/inner.xml',diskSource:{src:'inner.xml',currentFilePath:'/robot/middle.xml'},
+    nodes:[{id:'inner-skill',type:'custom',data:{fullSkillName:'slots.SlotIO#A'}}],
+    savedFingerprint:JSON.stringify({nodes:[]}),
+  };
+  const tabs=[root,middle,inner];
+  const entering = modelHarness.resolveLocation(root,tabs,{kind:'transition',
+    transition:{source:'Wait#1#middle',target:'inner#middle'}});
+  assert.equal(entering?.tabId,'middle');
+  assert.equal(entering?.nodeId,'inner-wrapper');
+  const wrapper = modelHarness.resolveLocation(root,tabs,{kind:'state',state:'inner#middle'});
+  assert.equal(wrapper?.tabId,'middle');
+  assert.equal(wrapper?.nodeId,'inner-wrapper');
+  const firstSkill = modelHarness.resolveLocation(root,tabs,{kind:'state',state:'slots.SlotIO#A#inner#middle'});
+  assert.equal(firstSkill?.tabId,'inner');
+  assert.equal(firstSkill?.nodeId,'inner-skill');
 });

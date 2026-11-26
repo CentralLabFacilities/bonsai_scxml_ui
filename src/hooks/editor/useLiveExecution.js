@@ -4,11 +4,15 @@ import { isEditorCloneNode } from "../../utils/editorClones.js";
 import { sameRuntimeDocumentIgnoringPositions } from "../../utils/runtimeDocumentCompatibility.js";
 import { buildRuntimeTransitionEdgeIndex, findRuntimeTransitionEdgeIds } from "../../utils/runtimeTransitionMatching.js";
 import { measureEditorTask } from "../../utils/editorPerf.js";
-import { inspectedSubMachineSourceMatches, isRuntimeHistoryDebugEnabled, traceRuntimeHistory } from "../../utils/runtimeSnapshotNavigation.js";
+import { inspectedSubMachineSourceMatches, isRuntimeHistoryDebugEnabled, runtimeSubMachineFocusOffsetY, traceRuntimeHistory } from "../../utils/runtimeSnapshotNavigation.js";
 import { useDerivedGraphSnapshot } from "../graph/useEditorGraphMaintenance.js";
 import {
   getActiveParallelViews,
   getExitedParallelKeys,
+  classifyConfirmedParallelExit,
+  runtimeParallelKeysForState,
+  runtimeParallelKeysForExplicitContainerExit,
+  commonParallelKeysForEmittedSkillEvent,
   parallelOf,
   parallelCameraPlan,
   describeParallelLane,
@@ -28,6 +32,17 @@ const runnerId = (value) => {
   const skill = hash < 0 ? id : id.slice(0, hash);
   return skill.slice(skill.lastIndexOf(".") + 1) + (hash < 0 ? "" : id.slice(hash));
 };
+
+// A wrapper-level entry is still an event in the parent SCXML. Wait until a
+// descendant of that invocation is observed before navigating into its file.
+// Never infer this from the transition event name or the wrapper's own entry.
+function hasObservedChildRuntimeState(suffix, currentStates, enteredStates, exitedStates) {
+  const exited = new Set((exitedStates || EMPTY).map(runnerId));
+  return [...(currentStates || EMPTY), ...(enteredStates || EMPTY)].some((item) => {
+    const state = runnerId(item);
+    return state.length > suffix.length && state.endsWith(suffix) && !exited.has(state);
+  });
+}
 
 const fingerprint = (tab) => tab?.fingerprint ?? (tab?.isModified ? null : tab?.savedFingerprint);
 
@@ -246,6 +261,25 @@ export function resolveRuntimeSnapshotLocation(workflow, tabsSnapshot, frame, fo
   }
   const unique = [...new Set(candidates)];
   const contexts = model.wrappers || EMPTY;
+  // A transition INTO a sourced sub-SM and the wrapper's own entry snapshot
+  // are events in the PARENT SCXML. They must never open the child tab, even
+  // when that child is already inspected. Its first actual child state is a
+  // separate, subsequent snapshot and resolves using the invocation suffix.
+  const wrapperBoundaryState = frame.kind === "transition" && frame.transition
+    ? runnerId(frame.transition.target)
+    : !frame.transition && frame.state ? runnerId(frame.state) : "";
+  if (wrapperBoundaryState) {
+    const matching = contexts.filter((wrapper) =>
+      runnerId(wrapper.group.identity + wrapper.context.suffix) === wrapperBoundaryState);
+    if (matching.length === 1) {
+      const wrapper = matching[0];
+      return report({
+        tabId: wrapper.context.document.tab.id,
+        nodeId: wrapper.group.id,
+        state: wrapperBoundaryState,
+      }, "wrapper-boundary-in-parent", unique);
+    }
+  }
   const depth = (id) => Math.max(0, ...contexts.flatMap((wrapper) => {
     if (id.length > wrapper.suffix.length && id.endsWith(wrapper.suffix)) return [wrapper.suffix.length + 1];
     // A wrapper target is the entry into a child document, not an ordinary
@@ -504,6 +538,16 @@ export function useLiveExecution({
     () => getExitedParallelKeys(model, transitions),
     [model, transitions],
   );
+  // The Run control receives actual raw transition events before React has
+  // necessarily committed a new canvas frame. Classify parallel exits here,
+  // using the same compiled, invocation-qualified SCXML model as highlighting.
+  const classifyRuntimeParallelExit = useMemo(() => (transition, activeStates) =>
+    classifyConfirmedParallelExit(model, transition, activeStates), [model]);
+  const runtimeParallelKeysForPendingState = useMemo(() => (state, eventName, activeStates) =>
+    state ? runtimeParallelKeysForState(model, state)
+      : commonParallelKeysForEmittedSkillEvent(model, eventName, activeStates), [model]);
+  const runtimeParallelKeysForContainerExit = useMemo(() => (state) =>
+    runtimeParallelKeysForExplicitContainerExit(model, state), [model]);
   const parallelViews = useMemo(() => {
     const snapshot = liveExecution?.snapshot || {};
     return getActiveParallelViews(model, orderedStates, {
@@ -900,22 +944,18 @@ export function useLiveExecution({
         )[0];
         if (selected) nav.parallelLocks.set(view.key, selected.suffix);
       }
-      // Wrapper-level entries can arrive before any child skill entry.
-      // Opening must not depend on the engine publishing a child leaf first.
+      // Do not open a child on the transition into its wrapper or the
+      // wrapper's own state_entered event. Those belong in the parent view.
+      // Only a confirmed state *inside* that invocation may trigger entry
+      // navigation. This also works when the child has not yet been inspected:
+      // the runtime suffix proves the document boundary without guessing a
+      // skill from a short name or an event label.
       const justEntered = (liveExecution?.snapshot?.enteredStates || []).map(runnerId);
-      const exited = new Set((liveExecution?.snapshot?.exitedStates || []).map(runnerId));
-      const currentTransitionTargets = transitions.map((item) => runnerId(item.target));
-      const wrapperIsActive = (wrapper) => {
-        const wrapperState = runnerId(wrapper.group.identity + wrapper.context.suffix);
-        return [...currentStates, ...justEntered, ...currentTransitionTargets].some((state) =>
-          ((state.length > wrapper.suffix.length && state.endsWith(wrapper.suffix)) || state === wrapperState) &&
-          !exited.has(state),
-        );
-      };
-      // Some engines publish the sub-SM wrapper entry before any child leaf,
-      // so getActiveParallelViews() cannot yet resolve it as a lane state.
-      // For an *explicitly followed* lane, that recorded wrapper entry is
-      // sufficient to establish the lane lock. It never selects a sibling.
+      const exitedStates = liveExecution?.snapshot?.exitedStates || EMPTY;
+      const wrapperIsActive = (wrapper) =>
+        hasObservedChildRuntimeState(wrapper.suffix, currentStates, justEntered, exitedStates);
+      // An explicitly clicked lane can still own a child invocation before
+      // parallelViews resolves all its descendants. Never select a lane here.
       if (choice?.parallelKey && choice?.laneId && !nav.parallelLocks.has(choice.parallelKey)) {
         const selectedWrapper = model.wrappers.find((wrapper) => {
           const owner = parallelOf(wrapper.context, wrapper.group.id);
@@ -1149,18 +1189,20 @@ export function useLiveExecution({
           : activeTransition?.cameraIds.length
             ? activeTransition.cameraIds
             : projection.cameraIds;
-        if (liveExecution?.watching === false) traceRuntimeHistory("camera.fit-requested", {
-          activeTabId, ids, explicit: Boolean(explicitHistoricalCameraIds.length),
-          childView: activeTabId !== workflow?.id, focusRequest: liveExecution?.focusRequest,
-        });
-        // Keep ordinary Run focus stable; sub-SM tabs receive a modest
-        // screen-space downward offset after the fit is calculated.
+        // Correct the screen-space center for focused sub-SM nodes, whether
+        // this is a child tab or the wrapper/incoming transition in its parent.
+        // Ordinary parent skill/parallel camera fits are unchanged.
         const childView = activeTabId !== workflow?.id &&
           model?.contexts.some((context) => context.parent && context.document.tab.id === activeTabId);
-        if (childView && getViewport && setViewport) {
-          // Position active execution below the canvas midline, away from
-          // the top bar. If the runtime mapping is unavailable, openTab's
-          // ordinary initial fit still keeps the child graph visible.
+        const focusOffsetY = runtimeSubMachineFocusOffsetY(ids, visibleById, childView);
+        if (liveExecution?.watching === false) traceRuntimeHistory("camera.fit-requested", {
+          activeTabId, ids, explicit: Boolean(explicitHistoricalCameraIds.length),
+          childView: Boolean(childView), offsetY: focusOffsetY,
+          focusRequest: liveExecution?.focusRequest,
+        });
+        if (focusOffsetY && getViewport && setViewport) {
+          // Keep the original fit's zoom/bounds, then move its screen-space
+          // center below the top bar without altering the saved graph layout.
           void Promise.resolve(fitView({ nodes: ids.map((id) => ({ id })), padding: 0.55, duration: 0, maxZoom: 1.15 }))
             .then((applied) => {
               if (liveExecution?.watching === false) traceRuntimeHistory("camera.fit-result", {
@@ -1177,7 +1219,7 @@ export function useLiveExecution({
               }
               const viewport = getViewport();
               follow.pending = null;
-              void setViewport({ ...viewport, y: viewport.y + 76 }, { duration: 300 });
+              void setViewport({ ...viewport, y: viewport.y + focusOffsetY }, { duration: 300 });
             })
             .catch((error) => {
               traceRuntimeHistory("camera.fit-error", { activeTabId, message: String(error?.message || error) });
@@ -1246,6 +1288,9 @@ export function useLiveExecution({
     runtimeParallelViews: presentedParallelViews,
     runtimeLaneTimelineIndices,
     runtimeExitedParallelKeys: exitedParallelKeys,
+    classifyRuntimeParallelExit,
+    runtimeParallelKeysForPendingState,
+    runtimeParallelKeysForContainerExit,
     runtimeActiveSubMachines: activeSubMachines,
     snapshotInvocationSuffixes,
     runtimeTabContexts,

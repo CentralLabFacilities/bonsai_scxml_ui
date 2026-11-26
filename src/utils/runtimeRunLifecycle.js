@@ -1,6 +1,12 @@
 /** One execution per Run window. HTTP Stop acknowledgement alone is not termination. */
-export const RUNTIME_STOP_COOLDOWN_MS = 1000;
 export const isConfirmedStopped = (status) => String(status || "").toUpperCase() === "STOPPED";
+/** The event bus has monotonically increasing sequences. A delayed Stop from
+ * a previous Run must never terminate a newly accepted Run. */
+export function isStaleRunStopEvent(message, currentStartSequence) {
+  const sequence = Number(message?.sequence);
+  return Number.isFinite(currentStartSequence) && Number.isFinite(sequence) &&
+    sequence < currentStartSequence;
+}
 export const isRuntimeStopEvent = (message) =>
   message?.type === "stopped" ||
   (message?.type === "status" && isConfirmedStopped(message?.details?.value ?? message?.data?.value));
@@ -8,11 +14,6 @@ export const isRuntimeStopEvent = (message) =>
 /** Run history is inspectable after STOPPED; Live is not. Close is a hard boundary. */
 export function runCanvasMayHighlight({ windowOpen, hasFrame, watching, started, confirmedStopped }) {
   return Boolean(windowOpen && hasFrame && (!watching || (started && !confirmedStopped)));
-}
-
-/** A cooldown is a pragmatic UI guard, not a substitute for event identity. */
-export function mayStartAfterStop(now, stoppedAt) {
-  return !stoppedAt || now >= stoppedAt + RUNTIME_STOP_COOLDOWN_MS;
 }
 
 /** Snapshot selection is separate from the engine lifecycle. STOPPED selects
@@ -27,20 +28,5 @@ export function selectRunFrameAfterEvent(previous, next, isStop) {
       ? next.frames.findIndex((item) => item.id === "run:stopped")
       : previous.watching ? next.frames.length - 1 : Math.max(0, retained),
     watching: previous.watching && !stopped,
-  };
-}
-
-/** A direct history click selects its uniquely recorded owning lane. Global
- * or ambiguously attributed events return to Overview instead of guessing. */
-export function historyLaneForIndex(indicesByLane, index) {
-  if (!Number.isInteger(index)) return null;
-  const owners = [...(indicesByLane?.entries() || [])]
-    .filter(([, indices]) => indices.includes(index))
-    .map(([key]) => key);
-  if (owners.length !== 1) return null;
-  const key = owners[0];
-  const delimiter = key.lastIndexOf(":");
-  return delimiter < 0 ? null : {
-    parallelKey: key.slice(0, delimiter), laneId: key.slice(delimiter + 1),
   };
 }
