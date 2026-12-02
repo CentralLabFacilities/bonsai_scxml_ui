@@ -37,6 +37,8 @@ export function useEditorDetailsCallbacks(callbacks) {
       onSetEventTarget: (...args) => latest.current.onSetEventTarget?.(...args),
       getParameterEditSource: (...args) => latest.current.getParameterEditSource?.(...args),
       onUpdateParameter: (...args) => latest.current.onUpdateParameter?.(...args),
+      onAddManualParameter: (...args) => latest.current.onAddManualParameter?.(...args),
+      onDeleteManualParameter: (...args) => latest.current.onDeleteManualParameter?.(...args),
       onUpdateStateActions: (...args) => latest.current.onUpdateStateActions?.(...args),
       onUpdateSendEvents: (...args) => latest.current.onUpdateSendEvents?.(...args),
       onUpdateInSlotPath: (...args) => latest.current.onUpdateInSlotPath?.(...args),

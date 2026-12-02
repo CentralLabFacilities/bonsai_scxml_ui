@@ -26,6 +26,8 @@ function DetailsPanel({
   availableTargetNodes = [],
   onSetEventTarget,
   onUpdateParameter,
+  onAddManualParameter,
+  onDeleteManualParameter,
   getParameterEditSource,
   onUpdateInSlotPath,
   onUpdateOutSlotPath,
@@ -413,9 +415,12 @@ function DetailsPanel({
 
         {visibleActiveTab === "parameter" && !isSubMachine && !hidesParameterAndSlots && (
           <ParametersSection
+            key={selectedNode.id}
             selectedNode={selectedNode}
             valueVariables={actionValueVariables || globalDataModel || []}
             onUpdateParameter={onUpdateParameter}
+            onAddManualParameter={onAddManualParameter}
+            onDeleteManualParameter={onDeleteManualParameter}
             getParameterEditSource={getParameterEditSource}
           />
         )}

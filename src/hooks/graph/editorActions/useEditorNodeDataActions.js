@@ -202,6 +202,41 @@ export function useEditorNodeDataActions({
     [setNodes, applyWorkflowCommand],
   );
 
+  const addManualParameter = useCallback((nodeId, rawKey, expression = "") => {
+    const current = parameterCallbacksRef.current;
+    const liveNodes = current.getDocumentSnapshot?.().nodes || current.nodes;
+    const node = liveNodes.find((entry) => entry.id === nodeId && entry.type === "custom" && !entry.data?.isSkillClone);
+    if (!node) return "Skill not found.";
+    const key = String(rawKey || "").trim();
+    if (!key || /[\s<>"'&]/.test(key)) return "Enter a valid parameter name without whitespace or XML markup characters.";
+    const previous = node.data?.params || [];
+    if (previous.some((entry) => entry.key === key)) return `Parameter ${key} already exists.`;
+    const validation = validateParameterValue({ key, type: "Unknown" }, expression, [], { allowEmpty: true });
+    if (!validation.valid) return validation.error || "Invalid parameter value.";
+    const next = [...previous, { key, expr: validation.value, type: "", required: false,
+      description: "", manual: true, unused: null }];
+    current.setNodes(liveNodes.map((entry) => entry.id === nodeId
+      ? { ...entry, data: { ...entry.data, params: next } } : entry));
+    void current.syncStateParameters?.(nodeId, next);
+    void current.updateEventsFromParameters?.(nodeId, next);
+    return null;
+  }, []);
+
+  const deleteManualParameter = useCallback((nodeId, key) => {
+    const current = parameterCallbacksRef.current;
+    const liveNodes = current.getDocumentSnapshot?.().nodes || current.nodes;
+    const node = liveNodes.find((entry) => entry.id === nodeId);
+    const previous = node?.data?.params || [];
+    if (!previous.some((entry) => entry.key === key && entry.manual)) return;
+    const next = previous.filter((entry) => !(entry.key === key && entry.manual));
+    current.setNodes(liveNodes.map((entry) => entry.id === nodeId
+      ? { ...entry, data: { ...entry.data, params: next } } : entry));
+    void current.syncStateParameters?.(nodeId, next);
+    // The successful post-deletion GET is the authority for disappearing
+    // interfaces. It must not delete unrelated transitions or semantic slots.
+    void current.updateEventsFromParameters?.(nodeId, next, { removedParameter: true });
+  }, []);
+
   const updateNodeParameter = useCallback((nodeId, parameterIndex, expression, commit = false, source = undefined) => {
     const current = parameterCallbacksRef.current;
     const document = current.getDocumentSnapshot?.();
@@ -427,6 +462,8 @@ export function useEditorNodeDataActions({
     updateNodeSource,
     getNodeParameterEditSource,
     updateNodeParameter,
+    addManualParameter,
+    deleteManualParameter,
     updateStateActions,
     updateSendEvents,
     updateSkillSlotPath,

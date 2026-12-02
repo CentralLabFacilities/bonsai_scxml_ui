@@ -1,3 +1,4 @@
+import { importedManualParameterStatus } from "./skillDefinitionRefresh.js";
 import { MarkerType } from "@xyflow/react";
 import { resolveSkillInspectionParams } from "./skillInspectionParams.js";
 import { matchImportedSlotDeclaration } from "./scxmlSlotMatching.js";
@@ -738,15 +739,14 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
       });
     }
 
-    const baseSkillApiData = behaviorExit || srcAttr ? {} : (await fetchSkillData(baseSkillName)) || {};
+    const baseResponse = behaviorExit || srcAttr ? null : await fetchSkillData(baseSkillName);
+    const baseSkillApiData = baseResponse || {};
+    const baseRequestedParams = baseResponse && !baseResponse.error ? (baseResponse.params || []) : null;
 
-    const knownParameterKeys = new Set((baseSkillApiData.params || []).map((param) => param?.key).filter(Boolean));
-
-    const localParams = Object.fromEntries(
-      Object.entries(stateDatamodelValues).filter(
-        ([key]) => knownParameterKeys.size === 0 || knownParameterKeys.has(key),
-      ),
-    );
+    // State-local <data> entries are candidate configurator inputs. Dynamic
+    // keys may be unknown to the unparameterized GET, so filtering by that
+    // response loses both the key and its conditionally requested interfaces.
+    const localParams = { ...stateDatamodelValues };
 
     const { params: inspectionParams, unresolved: unresolvedParams } = resolveSkillInspectionParams(
       localParams,
@@ -754,13 +754,12 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
       baseSkillApiData.params || [],
     );
     const hasConfiguredParameters = Object.keys(localParams).length > 0;
-    let skillApiData = behaviorExit
-      ? {}
-      : hasConfiguredParameters
-        ? unresolvedParams.length === 0
-          ? (await fetchSkillData(baseSkillName, inspectionParams, { fallbackToBase: false })) || baseSkillApiData
-          : baseSkillApiData
-        : baseSkillApiData;
+    const inspectedDefinition = !behaviorExit && hasConfiguredParameters && unresolvedParams.length === 0
+      ? await fetchSkillData(baseSkillName, inspectionParams, { fallbackToBase: false })
+      : null;
+    const inspectionSucceeded = Boolean(inspectedDefinition && !inspectedDefinition.error && Array.isArray(inspectedDefinition.params));
+    let skillApiData = behaviorExit ? {} : inspectedDefinition && !inspectedDefinition.error
+      ? inspectedDefinition : baseSkillApiData;
 
     if (!behaviorExit && !srcAttr) {
       // The SCXML document is authoritative for connections that already
@@ -817,11 +816,16 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
 
     const parameterDefinitions = Array.from(
       new Map(
-        [...(baseSkillApiData.params || []), ...(skillApiData.params || [])]
+        [...(baseSkillApiData.params || []), ...(skillApiData.params || []),
+          ...Object.keys(stateDatamodelValues).map((key) => ({ key }))]
           .filter((param) => param?.key)
           .map((param) => [param.key, param]),
       ).values(),
-    );
+    ).map((definition) => {
+      const requestedDefinition = (skillApiData.params || []).find((param) => param?.key === definition.key);
+      const baseDefinition = (baseSkillApiData.params || []).find((param) => param?.key === definition.key);
+      return { ...(baseDefinition || {}), ...definition, ...(requestedDefinition || {}) };
+    });
 
     const parameterValidationVariables = [
       ...globalDataEntries,
@@ -863,6 +867,11 @@ export const parseScxmlFile = async (xmlText, fetchSkillData, getNodeId, parsedW
         default: param.default,
         description: param.description || "",
         expr,
+        // Origin is derived from the unconfigured skill definition on load.
+        // This survives save/reopen without inventing Java-facing SCXML tags.
+        ...importedManualParameterStatus(
+          param.key, baseRequestedParams, skillApiData.params, inspectionSucceeded,
+        ),
       };
     });
 

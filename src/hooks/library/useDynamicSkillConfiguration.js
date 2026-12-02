@@ -3,48 +3,11 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 import { normalizeSlotType } from "../../utils/editorGraph.js";
 import { fillMissingSharedSlotBindings } from "../../utils/sharedSlotBindings.js";
 import { resolveSkillInspectionParams } from "../../utils/skillInspectionParams.js";
-import { reconcileRefreshedSkillEvents, reconcileRefreshedSlotRequests } from "../../utils/skillDefinitionRefresh.js";
+import { getConfiguredSkillParameters, reconcileRefreshedSkillEvents, reconcileRefreshedSkillParameters, reconcileRefreshedSlotRequests, removedSkillInterfaceKeys } from "../../utils/skillDefinitionRefresh.js";
 import { getLogicalEdgeSourceHandle, getLogicalEdgeSourceId } from "../../utils/transitionSemantics.js";
 
 const reconcileDynamicSlots = (currentSlots = [], requestedSlots = []) =>
   reconcileRefreshedSlotRequests(currentSlots, requestedSlots, normalizeSlotType);
-
-const reconcileDynamicParameters = (currentParams = [], requestedParams = []) => {
-  const paramsByKey = new Map();
-  for (const param of currentParams || []) {
-    const key = param?.key;
-    if (!Number.isNaN(key) && !paramsByKey.has(key)) paramsByKey.set(key, param);
-  }
-  return (Array.isArray(requestedParams) ? requestedParams : []).map((requestedParam) => {
-    const existingParam = paramsByKey.get(requestedParam?.key);
-
-    return {
-      ...requestedParam,
-      key: requestedParam?.key || "",
-      type: requestedParam?.type || existingParam?.type || "Unknown",
-      required: Boolean(requestedParam?.required),
-      default: requestedParam?.default,
-      description: requestedParam?.description ?? existingParam?.description ?? "",
-      // Parameter requests can depend on other parameter values.
-      // Keep the value the user already entered when a parameter
-      // is still requested, while newly requested parameters start
-      // empty and parameters no longer requested disappear.
-      expr: existingParam?.expr ?? "",
-    };
-  });
-};
-
-const getConsumedParameters = (parameterList = []) => {
-  const params = {};
-  parameterList.forEach((param) => {
-    if (!param?.key) return;
-    const expr = param.expr;
-    // Empty editor fields are omitted, not supplied as defaults.
-    if (expr === undefined || expr === null || String(expr).trim() === "") return;
-    params[param.key] = expr;
-  });
-  return params;
-};
 
 const getParameterSnapshot = (params) =>
   new Map(
@@ -63,7 +26,7 @@ const getParameterSnapshot = (params) =>
   );
 
 const parametersMatch = (expected, parameterList) => {
-  const current = getParameterSnapshot(getConsumedParameters(parameterList));
+  const current = getParameterSnapshot(getConfiguredSkillParameters(parameterList));
   return (
     expected.size === current.size &&
     [...expected].every(([key, value]) => current.has(key) && Object.is(current.get(key), value))
@@ -91,9 +54,11 @@ export function useDynamicSkillConfiguration({
   getDocumentSnapshot,
   getActiveDocumentIdentity,
   setNodes,
+  setEdges,
   fetchSkillData,
   checkSlotConnection,
   syncStateConfigurationAfterCommit,
+  syncTransitionsForSource,
 }) {
   const requestVersionsRef = useRef(new Map());
   const requestSequenceRef = useRef(0);
@@ -103,8 +68,8 @@ export function useDynamicSkillConfiguration({
   const callbacksRef = useRef(null);
 
   useLayoutEffect(() => {
-    callbacksRef.current = { checkSlotConnection, syncStateConfigurationAfterCommit };
-  }, [checkSlotConnection, syncStateConfigurationAfterCommit]);
+    callbacksRef.current = { checkSlotConnection, syncStateConfigurationAfterCommit, syncTransitionsForSource };
+  }, [checkSlotConnection, syncStateConfigurationAfterCommit, syncTransitionsForSource]);
 
   useLayoutEffect(() => {
     mountedRef.current = true;
@@ -167,7 +132,7 @@ export function useDynamicSkillConfiguration({
   );
 
   const updateEventsFromParameters = useCallback(
-    async (nodeId, parameterOverride = null) => {
+    async (nodeId, parameterOverride = null, { removedParameter = false } = {}) => {
       if (!mountedRef.current) return;
       const documentIdentity = getActiveDocumentIdentity();
       const node = getDocumentSnapshot().nodes.find((candidate) => candidate.id === nodeId);
@@ -178,7 +143,7 @@ export function useDynamicSkillConfiguration({
 
       const parameterList = Array.isArray(parameterOverride) ? parameterOverride : node.data?.params || [];
 
-      const rawParams = getConsumedParameters(parameterList);
+      const rawParams = getConfiguredSkillParameters(parameterList);
       const document = getDocumentSnapshot();
       const { params, unresolved } = resolveSkillInspectionParams(
         rawParams,
@@ -194,6 +159,8 @@ export function useDynamicSkillConfiguration({
           `Cannot preview conditional slots for ${fullSkillName}: ` +
             `runtime variable values are unknown (${unresolved.join(", ")}).`,
         );
+        // This is not a successful inspection; keep previous unused-key
+        // findings, if any, rather than inventing new ones.
         return false;
       }
 
@@ -210,45 +177,57 @@ export function useDynamicSkillConfiguration({
 
       try {
         const data = await fetchSkillData(fullSkillName, params, { fallbackToBase: false });
-        if (!data) return;
-
         const currentNodes = getDocumentSnapshot().nodes;
         const currentNode = currentNodes.find((candidate) => candidate.id === nodeId);
         if (!isCurrentRequest(request, currentNode)) return;
 
-        if (data.error) {
-          setNodes(
-            currentNodes.map((candidate) => {
-              if (candidate.id !== nodeId) return candidate;
-              return {
-                ...candidate,
-                data: { ...candidate.data, configurationError: data.error },
-              };
-            }),
-          );
+        if (!data || data.error) {
+          // No successful inspection means we cannot assert that any key is
+          // unused. Preserve configured values and all existing interfaces.
+          setNodes(currentNodes.map((candidate) => candidate.id !== nodeId ? candidate : {
+            ...candidate,
+            data: {
+              ...candidate.data,
+              configurationError: data?.error || "Skill inspection unavailable",
+              params: (candidate.data?.params || []).map((param) => param.manual
+                ? { ...param, unused: null } : param),
+            },
+          }));
           return false;
         }
 
-        let nextEvents = currentNode.data?.events || [];
+        // A deletion changes the dynamic interface only if the *new* complete
+        // inspection no longer requests a previously exposed slot/event. Do
+        // not infer dependencies from parameter names or touch semantic slots.
+        const removedInputs = removedParameter
+          ? removedSkillInterfaceKeys(currentNode.data?.inSlots || [], data.inSlots)
+          : new Set();
+        const removedOutputs = removedParameter
+          ? removedSkillInterfaceKeys(currentNode.data?.outSlots || [], data.outSlots)
+          : new Set();
+        const removedEvents = removedParameter
+          ? removedSkillInterfaceKeys(currentNode.data?.events || [], data.events)
+          : new Set();
+        const remainingIn = (currentNode.data?.inSlots || []).filter((entry) => !removedInputs.has(entry?.key));
+        const remainingOut = (currentNode.data?.outSlots || []).filter((entry) => !removedOutputs.has(entry?.key));
+        const remainingEvents = (currentNode.data?.events || []).filter((entry) => !removedEvents.has(entry?.id));
+        let nextEvents = remainingEvents;
         if (Array.isArray(data.events)) {
           const linkedHandles = getDocumentSnapshot()
-            .edges.filter((edge) => getLogicalEdgeSourceId(edge) === nodeId)
+            .edges.filter((edge) => getLogicalEdgeSourceId(edge) === nodeId && !removedEvents.has(getLogicalEdgeSourceHandle(edge)))
             .map(getLogicalEdgeSourceHandle);
-          nextEvents = reconcileRefreshedSkillEvents(currentNode.data?.events || [], data.events, linkedHandles);
+          nextEvents = reconcileRefreshedSkillEvents(remainingEvents, data.events, linkedHandles);
         }
 
-        const nextInSlots =
-          data.inSlots !== undefined
-            ? reconcileDynamicSlots(currentNode.data?.inSlots || [], data.inSlots)
-            : currentNode.data?.inSlots || [];
-        const nextOutSlots =
-          data.outSlots !== undefined
-            ? reconcileDynamicSlots(currentNode.data?.outSlots || [], data.outSlots)
-            : currentNode.data?.outSlots || [];
-        const nextParams =
-          data.params !== undefined
-            ? reconcileDynamicParameters(currentNode.data?.params || [], data.params)
-            : currentNode.data?.params || [];
+        const nextInSlots = Array.isArray(data.inSlots)
+          ? reconcileDynamicSlots(remainingIn, data.inSlots)
+          : currentNode.data?.inSlots || [];
+        const nextOutSlots = Array.isArray(data.outSlots)
+          ? reconcileDynamicSlots(remainingOut, data.outSlots)
+          : currentNode.data?.outSlots || [];
+        const nextParams = Array.isArray(data.params)
+          ? reconcileRefreshedSkillParameters(currentNode.data?.params || [], data.params)
+          : (currentNode.data?.params || []).map((param) => param.manual ? { ...param, unused: null } : param);
         const updatedNodes = currentNodes.map((candidate) => {
           if (candidate.id !== nodeId) return candidate;
           return {
@@ -272,10 +251,15 @@ export function useDynamicSkillConfiguration({
 
         // Rebase onto the live model, outside any replayable state updater.
         setNodes(updatedNodes);
-        scheduleSlotRebuild({ ...request, parameters: getParameterSnapshot(getConsumedParameters(nextParams)) });
+        if (removedEvents.size) {
+          setEdges((currentEdges) => currentEdges.filter((edge) =>
+            getLogicalEdgeSourceId(edge) !== nodeId || !removedEvents.has(getLogicalEdgeSourceHandle(edge))));
+        }
+        scheduleSlotRebuild({ ...request, parameters: getParameterSnapshot(getConfiguredSkillParameters(nextParams)) });
         // Await persistence so an explicit multi-skill refresh can
         // serialize native SCXML updates and report failures.
         await callbacksRef.current.syncStateConfigurationAfterCommit(nodeId);
+        if (removedEvents.size) await callbacksRef.current.syncTransitionsForSource(nodeId);
         return true;
       } catch (error) {
         if (
@@ -293,7 +277,7 @@ export function useDynamicSkillConfiguration({
           requestVersions.delete(nodeId);
       }
     },
-    [getDocumentSnapshot, getActiveDocumentIdentity, setNodes, fetchSkillData, isCurrentRequest, scheduleSlotRebuild],
+    [getDocumentSnapshot, getActiveDocumentIdentity, setNodes, setEdges, fetchSkillData, isCurrentRequest, scheduleSlotRebuild],
   );
 
   return {

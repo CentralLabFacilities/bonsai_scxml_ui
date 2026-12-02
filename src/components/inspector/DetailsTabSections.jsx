@@ -1,4 +1,5 @@
-import { FiLink2 } from "react-icons/fi";
+import { useState } from "react";
+import { FiLink2, FiPlus, FiTrash2 } from "react-icons/fi";
 import StateActionsEditor from "../inputs/StateActionsEditor.jsx";
 import TypedValueEditor from "../inputs/TypedValueEditor.jsx";
 import { SharedSkillSlotSection } from "./SlotDetailsPanel.jsx";
@@ -33,75 +34,112 @@ function CloneReferencesSection({ cloneNodes = [], onNavigateClone }) {
   );
 }
 
-function ParametersSection({ selectedNode, valueVariables = [], getParameterEditSource, onUpdateParameter }) {
+function ParameterCard({ selectedNode, param, index, valueVariables, getParameterEditSource, onUpdateParameter, onDelete }) {
   return (
-    <div className="slots-container">
-      <h3>Parameters</h3>
-
-      <div className="slot-list">
-        {(selectedNode.data.params || []).map((param, index) => (
-          <div
-            className="slot-text-field parameter-card"
-            key={JSON.stringify([
-              selectedNode.id,
-              selectedNode.type,
-              selectedNode.data.fullSkillName,
-              selectedNode.data.src,
-              selectedNode.data.isSkillClone,
-              selectedNode.data.isStateClone,
-              selectedNode.data.cloneOfNodeId,
-              selectedNode.data.scxmlStateId,
-              param.key,
-            ])}
-          >
-            <div className="parameter-card-header">
-              <div className="parameter-name">
-                {param.key}
-                {param.required && (
-                  <span className="parameter-required-star" title="Required parameter">
-                    *
-                  </span>
-                )}
-              </div>
-
-              <div className="parameter-badges">
-                <span
-                  className={`parameter-type-badge parameter-type-${String(param.type || "other")
-                    .toLowerCase()
-                    .replace(/[^a-z0-9]+/g, "-")}`}
-                >
-                  {param.type || "Unknown"}
-                </span>
-
-                {param.required && <span className="parameter-required-badge">Required</span>}
-              </div>
-            </div>
-
-            {param.description && <div className="parameter-description">{param.description}</div>}
-
-            <TypedValueEditor
-              id={`param-${selectedNode.id}-${index}`}
-              value={param.expr ?? ""}
-              sourceIdentity={param}
-              getCommitContext={() => getParameterEditSource?.(selectedNode.id, param.key)}
-              expectedType={param.type}
-              variables={valueVariables}
-              inputClassName="parameter-value-input"
-              placeholder={
-                param.default != null
-                  ? String(param.default)
-                  : param.type
-                    ? `${param.type} value or @variable`
-                    : "Enter value"
-              }
-              onCommit={(value, source, inputValue) =>
-                onUpdateParameter(index, value, true, source ? { ...source, inputValue } : source)
-              }
-            />
-          </div>
-        ))}
+    <div
+      className={`slot-text-field parameter-card ${param.manual && param.unused === true ? "parameter-card-unused" : ""}`}
+      title={param.manual && param.unused === true ? "This parameter was not requested by the skill configurator." : undefined}
+      key={JSON.stringify([selectedNode.id, selectedNode.type, selectedNode.data.fullSkillName, param.key])}
+    >
+      <div className="parameter-card-header">
+        <div className="parameter-name">
+          {param.key}
+          {param.required && (
+            <span className="parameter-required-star" title="Required parameter">*</span>
+          )}
+        </div>
+        <div className="parameter-badges">
+          <span className={`parameter-type-badge parameter-type-${String(param.type || "other")
+            .toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}>
+            {param.type || "Unknown"}
+          </span>
+          {param.required && <span className="parameter-required-badge">Required</span>}
+          {onDelete && (
+            <button type="button" className="manual-parameter-delete" title={`Delete ${param.key}`}
+              aria-label={`Delete manually added parameter ${param.key}`} onClick={() => onDelete(param.key)}>
+              <FiTrash2 />
+            </button>
+          )}
+        </div>
       </div>
+      {param.description && <div className="parameter-description">{param.description}</div>}
+      <TypedValueEditor
+        id={`param-${selectedNode.id}-${index}`}
+        value={param.expr ?? ""}
+        sourceIdentity={param}
+        getCommitContext={() => getParameterEditSource?.(selectedNode.id, param.key)}
+        expectedType={param.type}
+        variables={valueVariables}
+        inputClassName="parameter-value-input"
+        placeholder={param.default != null ? String(param.default) : param.type ? `${param.type} value or @variable` : "Enter value"}
+        onCommit={(value, source, inputValue) =>
+          onUpdateParameter(index, value, true, source ? { ...source, inputValue } : source)}
+      />
     </div>
+  );
+}
+
+function ParametersSection({ selectedNode, valueVariables = [], getParameterEditSource, onUpdateParameter,
+  onAddManualParameter, onDeleteManualParameter }) {
+  const [adding, setAdding] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [valueDraft, setValueDraft] = useState("");
+  const [addError, setAddError] = useState("");
+  const allParams = selectedNode.data.params || [];
+  const requestedParams = allParams.map((param, index) => ({ param, index })).filter(({ param }) => !param.manual);
+  const manualParams = allParams.map((param, index) => ({ param, index })).filter(({ param }) => param.manual);
+  const submit = (event) => {
+    event.preventDefault();
+    const error = onAddManualParameter?.(keyDraft, valueDraft);
+    if (error) { setAddError(error); return; }
+    setAdding(false);
+    setKeyDraft("");
+    setValueDraft("");
+    setAddError("");
+  };
+  const card = ({ param, index }, manual) => (
+    <ParameterCard
+      key={`${selectedNode.id}:${param.key}`}
+      selectedNode={selectedNode}
+      param={param}
+      index={index}
+      valueVariables={valueVariables}
+      getParameterEditSource={getParameterEditSource}
+      onUpdateParameter={onUpdateParameter}
+      onDelete={manual ? onDeleteManualParameter : null}
+    />
+  );
+  return (
+    <>
+      <div className="slots-container">
+        <h3>Parameters</h3>
+        <div className="slot-list">{requestedParams.map((entry) => card(entry, false))}</div>
+      </div>
+      <div className="slots-container">
+        <div className="manual-parameters-header">
+          <h3>Manually added parameters</h3>
+          <button type="button" className="manual-parameter-add" onClick={() => {
+            setAdding((open) => !open);
+            setAddError("");
+          }} aria-label="Add manual skill parameter">
+            <FiPlus /> Add
+          </button>
+        </div>
+        {adding && (
+          <form className="manual-parameter-form" onSubmit={submit}>
+            <input className="parameter-value-input" autoFocus value={keyDraft}
+              onChange={(event) => { setKeyDraft(event.target.value); setAddError(""); }}
+              placeholder="Parameter name" aria-label="Manual parameter name" />
+            <input className="parameter-value-input" value={valueDraft}
+              onChange={(event) => setValueDraft(event.target.value)}
+              placeholder="Value (optional)" aria-label="Manual parameter value" />
+            <button type="submit" className="manual-parameter-add">Add parameter</button>
+            {addError && <div className="manual-parameter-error" role="alert">{addError}</div>}
+          </form>
+        )}
+        <div className="slot-list">{manualParams.map((entry) => card(entry, true))}</div>
+      </div>
+    </>
   );
 }
 

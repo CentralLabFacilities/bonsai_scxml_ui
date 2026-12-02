@@ -637,6 +637,8 @@ function AppContent() {
     updateNodeSource,
     getNodeParameterEditSource,
     updateNodeParameter,
+    addManualParameter,
+    deleteManualParameter,
     toggleContainerCollapse,
     updateEdgeControlPoints,
     updateStateActions,
@@ -957,9 +959,11 @@ function AppContent() {
     getDocumentSnapshot,
     getActiveDocumentIdentity,
     setNodes,
+    setEdges,
     fetchSkillData,
     checkSlotConnection,
     syncStateConfigurationAfterCommit: rustWorkflowDocument.syncStateConfigurationAfterCommit,
+    syncTransitionsForSource: rustWorkflowDocument.syncTransitionsForSource,
   });
 
   // Refresh *definitions*, not the ReactFlow root. Remounting the canvas
@@ -1249,6 +1253,7 @@ function AppContent() {
   });
 
   const handleProblemClick = useProblemNavigation({
+    onParameterProblemFocus: handleOpenParameter,
     edges,
     setEdges,
     setNodes,
@@ -2362,6 +2367,8 @@ function AppContent() {
     getParameterEditSource: getNodeParameterEditSource,
     onUpdateParameter: (index, value, commit = false, source) =>
       updateNodeParameter(source?.nodeId || selectedNode.id, index, value, commit, source),
+    onAddManualParameter: (key, value) => addManualParameter(selectedNode.id, key, value),
+    onDeleteManualParameter: (key) => deleteManualParameter(selectedNode.id, key),
     onUpdateStateActions: updateStateActions,
     onUpdateSendEvents: updateSendEvents,
     onUpdateInSlotPath: (index, value, commit = false) =>

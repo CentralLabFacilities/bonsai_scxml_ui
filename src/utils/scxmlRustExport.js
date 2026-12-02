@@ -214,7 +214,7 @@ export const buildRustDataModelEntries = (globalDataModel = []) =>
 export const buildRustStateParameters = (parameters = []) =>
   (Array.isArray(parameters) ? parameters : [])
     .filter(
-      (parameter) => String(parameter?.expr ?? "").trim() !== "" || String(parameter?.default ?? "").trim() !== "",
+      (parameter) => Boolean(parameter?.manual) || String(parameter?.expr ?? "").trim() !== "" || String(parameter?.default ?? "").trim() !== "",
     )
     .map(normalizeParameter);
 

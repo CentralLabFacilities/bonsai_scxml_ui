@@ -172,6 +172,7 @@ export const useProblemNavigation = ({
   fitView,
   updateNodeInternals,
   selectEditorNode,
+  onParameterProblemFocus,
   getActiveDocumentIdentity,
   waitForCanvasPlacement,
 }) =>
@@ -242,6 +243,8 @@ export const useProblemNavigation = ({
             kind: "slot",
             tab: "slots",
           });
+        } else if (problem.parameterKey && problem.detailTab === "parameter" && onParameterProblemFocus) {
+          onParameterProblemFocus(selectedProblemNodeId, problem.parameterKey);
         } else {
           setNodes((currentNodes) =>
             currentNodes.map((node) => ({
@@ -282,6 +285,7 @@ export const useProblemNavigation = ({
       setShowTransitionEdges,
       updateNodeInternals,
       selectEditorNode,
+      onParameterProblemFocus,
       getActiveDocumentIdentity,
       waitForCanvasPlacement,
     ],

@@ -108,3 +108,71 @@ export function reconcileRefreshedSlotRequests(
   });
   return matched;
 }
+
+/**
+ * A parameter supplied explicitly by the editor is not necessarily in a base
+ * definition. It stays in the manual section even when reinspection requests
+ * it, and stays in the SCXML when the API does not request it.
+ * `unused` is trusted only for a successful, complete inspection response.
+ */
+export function reconcileRefreshedSkillParameters(currentParams = [], requestedParams = []) {
+  const requested = Array.isArray(requestedParams) ? requestedParams : [];
+  const existing = new Map((currentParams || []).filter((entry) => entry?.key).map((entry) => [entry.key, entry]));
+  const result = [];
+  const seen = new Set();
+  for (const definition of requested) {
+    const key = String(definition?.key || "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const previous = existing.get(key);
+    result.push({
+      ...definition,
+      key,
+      type: definition.type || previous?.type || "Unknown",
+      required: Boolean(definition.required),
+      description: definition.description ?? previous?.description ?? "",
+      expr: previous?.expr ?? "",
+      manual: Boolean(previous?.manual),
+      unused: false,
+    });
+  }
+  for (const previous of currentParams || []) {
+    if (!previous?.manual || !previous?.key || seen.has(previous.key)) continue;
+    result.push({ ...previous, unused: true });
+    seen.add(previous.key);
+  }
+  return result;
+}
+
+/** Only a fresh successful inspection may authorize destructive interface cleanup. */
+export function removedSkillInterfaceKeys(previous = [], requested = []) {
+  if (!Array.isArray(requested)) return new Set();
+  const available = new Set(requested.map((entry) => String(entry?.key ?? entry?.event ?? entry?.id ?? "")));
+  return new Set((previous || [])
+    .filter((entry) => !entry?.definitionMissing)
+    .map((entry) => String(entry?.key ?? entry?.id ?? ""))
+    .filter((key) => key && key !== "*" && key !== "fatal" && !available.has(key)));
+}
+
+/** Only successfully inspected, supplied parameters can be diagnosed as unused. */
+export function importedManualParameterStatus(key, baseParams, requestedParams, inspectionSucceeded) {
+  const manual = Array.isArray(baseParams) && !baseParams.some((param) => param?.key === key);
+  return {
+    manual,
+    unused: manual && inspectionSucceeded && Array.isArray(requestedParams)
+      ? !requestedParams.some((param) => param?.key === key)
+      : null,
+  };
+}
+
+/** A manually added key is intentional even if its value is empty. */
+export function getConfiguredSkillParameters(parameterList = []) {
+  const params = {};
+  for (const param of parameterList || []) {
+    if (!param?.key) continue;
+    const expr = param.expr;
+    if (!param.manual && (expr === undefined || expr === null || String(expr).trim() === "")) continue;
+    params[param.key] = expr ?? "";
+  }
+  return params;
+}

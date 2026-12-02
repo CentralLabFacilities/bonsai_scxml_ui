@@ -660,9 +660,22 @@ export function useEditorAnalysis({
   const fileProblems = activeWorkflowTab?.isModified ? EMPTY_PROBLEMS : activeWorkflowTab?.fileValidationProblems || EMPTY_PROBLEMS;
   const editorProblems = useDerivedGraphSnapshot([nativeOrBrowserProblems, semanticNodes, fileProblems], () => {
     const dependencyProblems = collectWorkflowDependencyProblems(semanticNodes);
-    return fileProblems.length || dependencyProblems.length
-      ? [...nativeOrBrowserProblems, ...fileProblems, ...dependencyProblems]
-      : nativeOrBrowserProblems;
+    // The Rust workflow validator cannot know which keys the Java skill
+    // inspection actually requested. Attach these warnings to the same
+    // Problems panel only after a successful parameterized inspection.
+    const unusedProblems = semanticNodes.flatMap((node) =>
+      (node.data?.params || []).filter((param) => param.manual && param.unused === true).map((param) => ({
+        id: `parameter-unused-${node.id}-${param.key}`,
+        severity: "warning",
+        category: "Parameters",
+        title: "Unused skill parameter",
+        message: `${getValidationNodeDisplayName(node)}: ${param.key} was not requested by the skill configurator.`,
+        nodeId: node.id,
+        parameterKey: param.key,
+        detailTab: "parameter",
+        mode: "event",
+      })));
+    return [...nativeOrBrowserProblems, ...fileProblems, ...dependencyProblems, ...unusedProblems];
   });
   const validationRevisionRef = useRef(0);
   const semanticNodeCount = semanticNodes?.length || 0;

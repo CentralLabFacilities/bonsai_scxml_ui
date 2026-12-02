@@ -13168,3 +13168,47 @@ dialog.container-delete-dialog-overlay::backdrop {
   color: #115e59;
 }
 .runtime-commander-status-pill.loaded .runtime-commander-status-dot { background: #0d9488; }
+
+/* Manual skill parameters intentionally reuse the existing parameter cards. */
+.manual-parameters-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.manual-parameters-header h3 { margin: 0; }
+.manual-parameter-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid #4d87e6;
+  border-radius: 6px;
+  background: #315f9a;
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.manual-parameter-add:hover { background: #3971b8; }
+.manual-parameter-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 0;
+}
+.manual-parameter-error { color: #fca5a5; font-size: 11px; }
+.manual-parameter-delete {
+  display: inline-flex;
+  padding: 3px;
+  border: 0;
+  color: var(--ui-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.manual-parameter-delete:hover { color: #fca5a5; }
+.parameter-card-unused { border-color: #e6a23c; }
+.parameter-card-unused:focus-within { border-color: #f59e0b; }
