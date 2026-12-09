@@ -284,6 +284,103 @@ mod tests {
             .all(|tr| tr.source_state_id == lane.id));
     }
 
+    // Boundary routing is visual. A canonical edge from Wait may be projected
+    // onto a lane or compound border with an opaque generated source handle.
+    // The exported transition event and owner must still refer to Wait.
+    #[test]
+    fn projected_parallel_exit_uses_skill_event_not_lane_event() {
+        let mut lane = node("lane-1", "parallelLane", Some("parallel"));
+        lane.full_skill_name = "Lane_1".into();
+        let mut wrapper = node("lane-body", "compound", Some("lane-1"));
+        wrapper.full_skill_name = "Lane_1".into();
+        let mut wait = node("wait-node", "custom", Some("lane-body"));
+        wait.full_skill_name = "example.Wait#1".into();
+        let request = EditorExportRequestDto {
+            nodes: vec![
+                node("parallel", "parallel", None),
+                lane,
+                wrapper,
+                wait,
+                node("end", "custom", None),
+            ],
+            edges: vec![EditorExportEdgeDto {
+                id: "real-exit".into(),
+                source: "lane-1".into(), // visible wrapper, not owner
+                source_handle: "exit-lane-1-end".into(), // visual routing token
+                target: "end".into(),
+                logical_sources: vec![EditorTransitionSourceDto {
+                    state_id: "wait-node".into(),
+                    handle: "success".into(),
+                }],
+                // A stale imported container alias cannot override an
+                // explicitly identified real skill source.
+                imported_raw_event: "Lane_1.success".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let workflow = build_workflow_from_editor(&request).unwrap();
+        assert_eq!(workflow.transitions.len(), 1);
+        assert_eq!(workflow.transitions[0].source_state_id, "lane-body");
+        assert_eq!(workflow.transitions[0].event, "Wait.success");
+        assert_eq!(workflow.transitions[0].logical_sources[0].state_id, "wait-node");
+        let xml = serialize_scxml(&workflow).unwrap();
+        assert!(xml.contains("event=\"Wait.success\""));
+        assert!(!xml.contains("Lane_1.success"));
+        assert!(!xml.contains("exit-lane-1-end"));
+    }
+
+    #[test]
+    fn projected_compound_exit_uses_skill_event_not_compound_event() {
+        let mut compound = node("container", "compound", None);
+        compound.full_skill_name = "Container".into();
+        let mut wait = node("wait", "custom", Some("container"));
+        wait.full_skill_name = "Wait#2".into();
+        let request = EditorExportRequestDto {
+            nodes: vec![compound, wait, node("end", "custom", None)],
+            edges: vec![EditorExportEdgeDto {
+                id: "exit".into(),
+                source: "container".into(),
+                source_handle: "exit-container-end".into(),
+                target: "end".into(),
+                logical_sources: vec![EditorTransitionSourceDto {
+                    state_id: "wait".into(),
+                    handle: "error.not_found".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let workflow = build_workflow_from_editor(&request).unwrap();
+        assert_eq!(workflow.transitions.len(), 1);
+        assert_eq!(workflow.transitions[0].source_state_id, "container");
+        assert_eq!(workflow.transitions[0].event, "Wait.error.not_found");
+    }
+
+    #[test]
+    fn projected_skill_edge_inside_a_compound_is_not_lost() {
+        let mut wait = node("wait", "custom", Some("container"));
+        wait.full_skill_name = "Wait".into();
+        let request = EditorExportRequestDto {
+            nodes: vec![node("container", "compound", None), wait, node("next", "custom", Some("container"))],
+            edges: vec![EditorExportEdgeDto {
+                id: "inside".into(),
+                source: "container".into(),
+                source_handle: "routing-handle".into(),
+                target: "next".into(),
+                logical_sources: vec![EditorTransitionSourceDto {
+                    state_id: "wait".into(), handle: "success".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let workflow = build_workflow_from_editor(&request).unwrap();
+        assert_eq!(workflow.transitions.len(), 1);
+        assert_eq!(workflow.transitions[0].source_state_id, "wait");
+        assert_eq!(workflow.transitions[0].event, "Wait.success");
+    }
+
     #[test]
     fn parallel_lane_exit_without_editor_wrapper_is_kept_on_lane() {
         let request = EditorExportRequestDto {

@@ -15,6 +15,7 @@ import {
   isAutoParallelLaneCompound,
 } from "../../utils/editorGeometry.js";
 import { useDerivedGraphSnapshot } from "./useEditorGraphMaintenance.js";
+import { edgeTouchesMutedConnection } from "../../utils/editorConnectionVisibility.js";
 import {
   boundaryTransitionKeys,
   buildBoundaryHelperIndex,
@@ -228,6 +229,7 @@ export function useEditorDisplay({
   isDraggingNode,
   draggingNodeId,
   hiddenNodeIds,
+  mutedConnectionNodeIds,
   parallelDropTargetId,
   compoundDropTargetId,
   nodeProblemSeverities,
@@ -436,10 +438,16 @@ export function useEditorDisplay({
   // Collapse outgoing container transitions for presentation only. Each
   // SCXML transition (and its ordered source/event/condition/assignments)
   // remains independent in document `edges`. Lanes never share groups.
-  const renderTransitionEdges = useMemo(
-    () => projectContainerTransitionGroups(normalizedTransitionEdges, transitionNodeById),
-    [normalizedTransitionEdges, transitionNodeById],
-  );
+  const renderTransitionEdges = useMemo(() => {
+    // Filter *semantic members* before forming grouped boundary connections.
+    // If one of several skills targeting the same exit is muted, its own
+    // transition disappears, but the other members retain their shared port.
+    const candidates = mutedConnectionNodeIds?.size
+      ? normalizedTransitionEdges.filter((edge) =>
+          !edgeTouchesMutedConnection(edge, mutedConnectionNodeIds))
+      : normalizedTransitionEdges;
+    return projectContainerTransitionGroups(candidates, transitionNodeById);
+  }, [normalizedTransitionEdges, transitionNodeById, mutedConnectionNodeIds]);
 
   const routingGeometryNodes = useRoutingNodeSnapshot(nodes, isDraggingNode);
 

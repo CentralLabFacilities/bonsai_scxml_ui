@@ -150,9 +150,8 @@ fn render_editor_slots(workflow: &Workflow, output: &mut String) {
 }
 
 fn render_root_datamodel(workflow: &Workflow, output: &mut String) {
-    // The editor has historically emitted a root <datamodel> even when it is
-    // empty. Keep that stable for desktop Rust serialization so a save does not
-    // introduce an avoidable structural diff in otherwise unchanged files.
+    // Always write a root <datamodel> with a skill package prefix, including
+    // documents imported without one. Preserve any user-specified prefix.
     output.push_str("    <datamodel>\n");
 
     let render_slots = |output: &mut String| {
@@ -185,6 +184,18 @@ fn render_root_datamodel(workflow: &Workflow, output: &mut String) {
         output.push_str("        </data>\n");
     };
 
+    // A directly imported Rust workflow may not have passed through the
+    // frontend's default-datamodel projection. Cover that path as well, but
+    // never replace an explicitly configured package prefix.
+    let has_state_prefix = workflow
+        .data_model
+        .iter()
+        .any(|entry| entry.id.trim() == "#_STATE_PREFIX");
+    if !has_state_prefix {
+        output.push_str("        <data id=\"#_STATE_PREFIX\" expr=\"'de.unibi.citec.clf.bonsai.skills.'\" />\n");
+        render_slots(output);
+    }
+
     for (index, entry) in workflow.data_model.iter().enumerate() {
         output.push_str(&format!(
             "        <data id=\"{}\" expr=\"{}\"{} />\n",
@@ -198,15 +209,11 @@ fn render_root_datamodel(workflow: &Workflow, output: &mut String) {
                 .unwrap_or_default()
         ));
 
-        // Match the historical JS exporter: #_SLOTS is placed directly after
-        // the first root datamodel entry (normally #_STATE_PREFIX).
-        if index == 0 {
+        // Preserve the established #_SLOTS placement for documents that
+        // already contain a prefix or another first datamodel entry.
+        if has_state_prefix && index == 0 {
             render_slots(output);
         }
-    }
-
-    if workflow.data_model.is_empty() {
-        render_slots(output);
     }
 
     output.push_str("    </datamodel>\n");
@@ -493,6 +500,40 @@ mod tests {
     use super::{escape_attr, serialize_scxml};
     use crate::core::model::{StateId, StateKind, Workflow};
     use crate::core::scxml::parse_scxml;
+
+    #[test]
+    fn adds_missing_state_prefix_once_when_serializing_and_reopening() {
+        let source = r##"<scxml initial="SkillA"><datamodel>
+            <data id="count" expr="0"/>
+            <data id="#_SLOTS"><slots><slot key="Language" state="SkillA" xpath="/language"/></slots></data>
+            </datamodel><state id="SkillA"/></scxml>"##;
+        let workflow = parse_scxml(source).unwrap();
+        assert!(!workflow.data_model.iter().any(|entry| entry.id == "#_STATE_PREFIX"));
+
+        let xml = serialize_scxml(&workflow).unwrap();
+        let declaration = "<data id=\"#_STATE_PREFIX\" expr=\"'de.unibi.citec.clf.bonsai.skills.'\" />";
+        assert_eq!(xml.matches("id=\"#_STATE_PREFIX\"").count(), 1);
+        assert!(xml.contains(declaration));
+        assert!(xml.find(declaration).unwrap() < xml.find("id=\"#_SLOTS\"").unwrap());
+        assert!(xml.find("id=\"#_SLOTS\"").unwrap() < xml.find("id=\"count\"").unwrap());
+        assert_eq!(serialize_scxml(&parse_scxml(&xml).unwrap()).unwrap(), xml);
+
+        let empty = serialize_scxml(&Workflow::default()).unwrap();
+        assert_eq!(empty.matches("id=\"#_STATE_PREFIX\"").count(), 1);
+        assert!(empty.contains(declaration));
+    }
+
+    #[test]
+    fn preserves_custom_state_prefix_without_adding_default_or_duplicate() {
+        let source = r##"<scxml><datamodel>
+            <data id="count" expr="0"/>
+            <data id="#_STATE_PREFIX" expr="'other.package.'"/>
+            </datamodel><state id="SkillA"/></scxml>"##;
+        let xml = serialize_scxml(&parse_scxml(source).unwrap()).unwrap();
+        assert_eq!(xml.matches("id=\"#_STATE_PREFIX\"").count(), 1);
+        assert!(xml.contains("id=\"#_STATE_PREFIX\" expr=\"'other.package.'\""));
+        assert!(!xml.contains("de.unibi.citec.clf.bonsai.skills."));
+    }
 
     #[test]
     fn keeps_apostrophes_in_double_quoted_attributes() {

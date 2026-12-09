@@ -395,3 +395,46 @@
 .react-flow.editor-node-dragging .react-flow__edge .react-flow__edge-path {
   filter: none !important;
 }
+
+/* Per-skill/slot connection visibility: presentation only, never delete SCXML.
+   Persistently muted nodes must remain dim even under hover/selection/Run. */
+.react-flow__node.editor-connections-muted {
+  opacity: 0.43 !important;
+}
+.react-flow__node.editor-connections-muted:hover,
+.react-flow__node.editor-connections-muted.selected {
+  opacity: 0.52 !important;
+}
+.editor-connections-eye-toggle {
+  position: absolute;
+  z-index: 25;
+  top: -13px;
+  right: -9px;
+  display: grid;
+  place-items: center;
+  height: 23px;
+  width: 23px;
+  padding: 0;
+  border: 1px solid #93c5fd;
+  border-radius: 50%;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 13px;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  box-shadow: 0 1px 5px rgba(15, 23, 42, .16);
+  transition: opacity 120ms ease;
+}
+.react-flow__node:hover .editor-connections-eye-toggle,
+.react-flow__node.selected .editor-connections-eye-toggle,
+.editor-connections-eye-toggle:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.editor-connections-eye-toggle:hover,
+.editor-connections-eye-toggle:focus-visible {
+  background: #dbeafe;
+  outline: 2px solid #93c5fd;
+  outline-offset: 1px;
+}

@@ -3,6 +3,7 @@ import { Position, useUpdateNodeInternals } from "@xyflow/react";
 import { FiExternalLink, FiLink2 } from "react-icons/fi";
 import {
   ConnectionHandle,
+  ConnectionVisibilityEye,
   IncomingTransitionHandle,
   NodeTitle,
   NodeWarning,
@@ -481,6 +482,7 @@ function StateCard({ id, data, selected, submachine = false }) {
       className={`${submachine ? "submachine-node" : "costum-node"} ${data.isInitial ? "initial-node" : ""} ${selected ? "selected-node" : ""} ${isFinalState ? "terminal-final-node" : ""} ${isBehaviorExit ? "behavior-exit-node" : ""} ${hasSlots ? "has-slot-dock" : ""} mode-${mode}`}
       style={width ? { width: `${width}px`, maxWidth: "520px" } : undefined}
     >
+      {!submachine && <ConnectionVisibilityEye id={id} data={data} />}
       <StateActionBadges id={id} data={data} />
       <NodeWarning title={data.editorWarningTitle || ""} />
       {showEvents && <IncomingTransitionHandle data={data} reconnect />}
@@ -560,6 +562,7 @@ function ReferenceNode({ id, data, selected, skill = false }) {
       className={`state-clone-node ${skill ? "" : `state-clone-${sourceType}`} ${selected ? "selected-node" : ""}`}
       style={skill ? { borderLeftColor: "#0f766e" } : undefined}
     >
+      {skill && <ConnectionVisibilityEye id={id} data={data} />}
       <IncomingTransitionHandle data={data} reconnect={skill} />
       <NodeTitle
         className="state-clone-header"

@@ -1,6 +1,6 @@
 import { Position } from "@xyflow/react";
 import { FiDatabase } from "react-icons/fi";
-import { ConnectionHandle } from "./NodeChrome.jsx";
+import { ConnectionHandle, ConnectionVisibilityEye } from "./NodeChrome.jsx";
 import { getSlotHandleDragFeedback, getSlotTypeStyle } from "../../utils/slotVisuals";
 
 function SlotNode({ id, data, selected = false }) {
@@ -62,6 +62,7 @@ function SlotNode({ id, data, selected = false }) {
       } ${isSlotClone ? "slot-node-reference" : ""} ${selected ? "selected-slot-node" : ""}`}
       style={getSlotTypeStyle(slotType)}
     >
+      <ConnectionVisibilityEye id={id} data={data} />
       <ConnectionHandle
         id={writeHandleId}
         type="target"

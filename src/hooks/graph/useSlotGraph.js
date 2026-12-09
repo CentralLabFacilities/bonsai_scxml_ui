@@ -189,11 +189,13 @@ export function useSlotGraph({ updateGraph, getDocumentSnapshot }) {
                     childNodeId: node.id,
                     childLabel: node.data?.label || node.data?.fullSkillName || "Sub-state machine",
                     access: slot.access || "inherit",
-                    slotKey: slot.key || "",
+                    slotKey: skillAccess?.key || slot.key || "",
                     slotPath: slot.path || "",
                     skillNodeId: skillAccess?.skillNodeId || null,
                     skillName: skillAccess?.skillName || null,
-                    subMachinePath: Array.isArray(slot.subMachinePath) ? slot.subMachinePath : [],
+                    subMachinePath: Array.isArray(skillAccess?.subMachinePath)
+                      ? skillAccess.subMachinePath
+                      : Array.isArray(slot.subMachinePath) ? slot.subMachinePath : [],
                     description: skillAccess?.description || slot.description || "",
                     type: slot.type || "Unknown",
                   },

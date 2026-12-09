@@ -191,5 +191,33 @@ export function getSlotTypeStyle(type) {
 }
 
 /** Slot dock presentation rows; original directional entries remain individually addressable. */
-export const getStateSlotDisplayRows = (data = {}, nodeType = "custom") =>
-  groupSharedSlotEntries(getStateSlotEntries(data, nodeType), nodeType === "custom");
+export const getStateSlotDisplayRows = (data = {}, nodeType = "custom") => {
+  const entries = getStateSlotEntries(data, nodeType);
+  if (nodeType !== "submachine") return groupSharedSlotEntries(entries, nodeType === "custom");
+
+  // Multiple child states (and sometimes different skill keys) can reference
+  // the same inherited XPath. One semantic slot gets one wrapper row, with
+  // separate read/write handles if both accesses are requested. Never renumber
+  // handles: persisted slot edges use their original inherited-slot indices.
+  const rows = [];
+  const byPath = new Map();
+  for (const entry of entries) {
+    if (!entry.handleId.startsWith("slot-submachine-")) {
+      rows.push({ ...entry, handles: [entry], groupKey: entry.handleId });
+      continue;
+    }
+    const path = String(entry.path || "").trim().replace(/^\/+/, "");
+    const key = path || entry.handleId;
+    const existing = byPath.get(key);
+    if (!existing) {
+      const row = { ...entry, handles: [entry], groupKey: entry.handleId };
+      byPath.set(key, row);
+      rows.push(row);
+    } else if (!existing.handles.some((handle) => handle.access === entry.access)) {
+      existing.handles.push(entry);
+      existing.access = "read-write";
+      existing.groupKey = existing.handles.map((handle) => handle.handleId).sort().join("|");
+    }
+  }
+  return rows;
+};

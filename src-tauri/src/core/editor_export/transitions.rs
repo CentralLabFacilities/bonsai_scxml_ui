@@ -11,20 +11,6 @@ use super::{
     },
 };
 
-fn edge_event(edge: &EditorExportEdgeDto, source: Option<&&EditorExportNodeDto>) -> String {
-    let raw = if !edge.source_handle.trim().is_empty() {
-        edge.source_handle.trim()
-    } else if !edge.label.trim().is_empty() {
-        edge.label.trim()
-    } else {
-        "success"
-    };
-    scxml_transition_event(
-        raw,
-        &source.map(|node| state_name(node)).unwrap_or_default(),
-    )
-}
-
 // Return the semantic source of an editor edge. A boundary edge's visible
 // source/handle are rendering artifacts and must not become SCXML events.
 fn semantic_edge_source<'a>(edge: &'a EditorExportEdgeDto) -> (&'a str, &'a str) {
@@ -41,6 +27,16 @@ fn semantic_edge_source<'a>(edge: &'a EditorExportEdgeDto) -> (&'a str, &'a str)
         .or_else(|| (!edge.label.trim().is_empty()).then_some(edge.label.trim()))
         .unwrap_or("success");
     (state_id, handle)
+}
+
+// Editor boundary edges start visually on a Compound or lane. Export ownership
+// must be derived from the underlying skill, never the canvas anchor.
+fn semantic_transition_owner<'a>(
+    edge: &EditorExportEdgeDto,
+    index: &ExportIndex<'a>,
+) -> Option<&'a str> {
+    let (source_id, _) = semantic_edge_source(edge);
+    index.transition_owner_id(source_id, &edge.target)
 }
 
 fn edge_logical_sources(
@@ -161,17 +157,14 @@ fn build_normal_transitions(
         Vec<crate::core::model::TransitionSourceDto>,
     )> = Vec::new();
 
-    for edge in request.edges.iter().filter(|edge| edge.source == node.id) {
-        if index.transition_owner_id(&edge.source, &edge.target) != Some(node.id.as_str()) {
+    for edge in request.edges.iter() {
+        let (logical_source_id, logical_handle) = semantic_edge_source(edge);
+        if logical_source_id != node.id
+            || semantic_transition_owner(edge, index) != Some(node.id.as_str())
+        {
             continue;
         }
-        let raw_event = if !edge.source_handle.trim().is_empty() {
-            edge.source_handle.clone()
-        } else if !edge.label.trim().is_empty() {
-            edge.label.clone()
-        } else {
-            "success".into()
-        };
+        let raw_event = logical_handle.to_string();
         let logical_sources = edge_logical_sources(edge, &node.id, &raw_event);
         combined.push((
             raw_event,
@@ -269,10 +262,11 @@ fn build_container_transitions(
         .iter()
         .enumerate()
         .filter_map(|(edge_index, edge)| {
-            let source_inside = index.is_inside_container(&edge.source, &node.id);
+            let (logical_source_id, _) = semantic_edge_source(edge);
+            let source_inside = index.is_inside_container(logical_source_id, &node.id);
             let target_inside = index.is_inside_container(&edge.target, &node.id);
             let owns_transition =
-                index.transition_owner_id(&edge.source, &edge.target) == Some(node.id.as_str());
+                semantic_transition_owner(edge, index) == Some(node.id.as_str());
             (source_inside && !target_inside && owns_transition).then_some((edge_index, edge))
         })
         .collect::<Vec<_>>();
@@ -302,7 +296,20 @@ fn build_container_transitions(
         // can write e.g. "parallel_1.success" or a generated boundary ID.
         let (logical_state_id, raw_handle) = semantic_edge_source(edge);
         let source = index.nodes_by_id.get(logical_state_id);
-        let full_event = if !edge.imported_raw_event.trim().is_empty() {
+        let source_is_skill = source.is_some_and(|source| {
+            matches!(source.node_type.as_str(), "custom" | "submachine")
+        });
+        let full_event = if source_is_skill {
+            // The real skill/exit token are authoritative. An old imported
+            // boundary descriptor may say Lane_1.success, but a container's
+            // name must never replace a known skill's emitted event.
+            scxml_transition_event(
+                raw_handle,
+                &source.map(|source| state_name(source)).unwrap_or_default(),
+            )
+        } else if !edge.imported_raw_event.trim().is_empty() {
+            // Preserve explicit imported non-skill/container handlers when
+            // no skill source has been established. Do not guess its owner.
             edge.imported_raw_event.trim().to_string()
         } else if edge.source == node.id && logical_state_id == node.id && raw_handle.contains('.')
         {
@@ -356,9 +363,9 @@ fn build_container_transitions(
         // lane, do not serialize a second transition on the old Parallel.
         if node.node_type == "parallel"
             && request.edges.iter().any(|edge| {
-                if !index.is_strict_descendant(&edge.source, &node.id)
-                    || index.transition_owner_id(&edge.source, &edge.target)
-                        == Some(node.id.as_str())
+                let (logical_source_id, _) = semantic_edge_source(edge);
+                if !index.is_strict_descendant(logical_source_id, &node.id)
+                    || semantic_transition_owner(edge, index) == Some(node.id.as_str())
                 {
                     return false;
                 }
@@ -368,17 +375,17 @@ fn build_container_transitions(
                     return false;
                 }
                 let (source_id, handle) = semantic_edge_source(edge);
-                let edge_event = if !edge.imported_raw_event.trim().is_empty() {
-                    edge.imported_raw_event.trim().to_string()
-                } else {
+                let source = index.nodes_by_id.get(source_id);
+                let skill_owned = source.is_some_and(|source| {
+                    matches!(source.node_type.as_str(), "custom" | "submachine")
+                });
+                let edge_event = if skill_owned || edge.imported_raw_event.trim().is_empty() {
                     scxml_transition_event(
                         handle,
-                        &index
-                            .nodes_by_id
-                            .get(source_id)
-                            .map(|source| state_name(source))
-                            .unwrap_or_default(),
+                        &source.map(|source| state_name(source)).unwrap_or_default(),
                     )
+                } else {
+                    edge.imported_raw_event.trim().to_string()
                 };
                 edge_event == raw_event
             })
@@ -461,12 +468,16 @@ pub(super) fn build_edge_target_routes(
         if edge.editor_target_instance_id.trim().is_empty() {
             continue;
         }
-        let source = index.nodes_by_id.get(edge.source.as_str());
+        let (logical_source_id, logical_handle) = semantic_edge_source(edge);
+        let source = index.nodes_by_id.get(logical_source_id);
         let semantic_target_id = index.semantic_state_id(&edge.target);
         let Some(target) = index.nodes_by_id.get(semantic_target_id.as_str()) else {
             continue;
         };
-        let event = edge_event(edge, source);
+        let event = scxml_transition_event(
+            logical_handle,
+            &source.map(|node| state_name(node)).unwrap_or_default(),
+        );
         let target_scxml_id = state_name(target);
         let key = (event.clone(), target_scxml_id.clone());
         let occurrence = occurrences.entry(key).or_insert(0);

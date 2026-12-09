@@ -1,7 +1,7 @@
 import { Handle, Position } from "@xyflow/react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { FiAlertCircle } from "react-icons/fi";
+import { FiAlertCircle, FiEye, FiEyeOff } from "react-icons/fi";
 import { startTargetEdgeReconnectFromEntry } from "../../utils/edgeReconnect";
 import { getConfiguredAssignments, formatStateActionTooltip } from "../../utils/stateActions";
 
@@ -34,6 +34,30 @@ export function ConnectionHandle({
             }
       }
     />
+  );
+}
+
+export function ConnectionVisibilityEye({ id, data }) {
+  if (!data?.onToggleConnectionVisibility) return null;
+  const hidden = Boolean(data.connectionsMuted);
+  return (
+    <button
+      type="button"
+      className="editor-connections-eye-toggle nodrag nopan"
+      title={hidden ? "Show this node's connections" : "Hide this node's connections"}
+      aria-label={hidden ? "Show connections" : "Hide connections"}
+      aria-pressed={hidden}
+      onPointerDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        data.onToggleConnectionVisibility(id);
+      }}
+      onDoubleClick={(event) => event.stopPropagation()}
+    >
+      {hidden ? <FiEyeOff aria-hidden="true" /> : <FiEye aria-hidden="true" />}
+    </button>
   );
 }
 

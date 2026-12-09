@@ -11,6 +11,21 @@ import {
   growAllStateContainersToContents,
 } from "./editorGeometry.js";
 
+/**
+ * Boundary points label the destination, not the event/exit token. Resolve
+ * against the visible graph where possible (including imported legacy ports
+ * that saved an event name into `name`). Keep the original descriptor in
+ * `rawEvent` for hover/inspection and transition semantics.
+ */
+export function getContainerExitDisplayLabel(event, getNode = null) {
+  const targetId = String(event?.target || "").trim();
+  if (targetId) {
+    const target = typeof getNode === "function" ? getNode(targetId) : null;
+    return String(target?.data?.label || target?.data?.fullSkillName || event?.targetLabel || targetId);
+  }
+  return String(event?.targetLabel || event?.name || event?.rawEvent || event?.id || "");
+}
+
 export function getContainerExitEvents(data, type) {
   // Imported/in-flight node data may temporarily have no event array.
   // Never let a malformed Parallel node crash the whole canvas.

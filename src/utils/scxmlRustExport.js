@@ -205,11 +205,19 @@ export const buildRustStateEditorPositions = ({ nodes = [], stateId, preparedGra
   return positions ? positions.map(normalizeEditorPosition) : null;
 };
 
-export const buildRustDataModelEntries = (globalDataModel = []) =>
-  (globalDataModel || []).map((entry) => ({
+// Every SCXML document needs the skill package prefix, including imported
+// workflows that originally omitted it. Preserve an explicitly supplied
+// prefix (which may point at a different skill package) without duplication.
+export const buildRustDataModelEntries = (globalDataModel = []) => {
+  const entries = (Array.isArray(globalDataModel) ? globalDataModel : []).map((entry) => ({
     id: String(entry?.id || ""),
     expression: serializeEditorValueForScxml(entry?.expr ?? ""),
   }));
+  if (!entries.some((entry) => entry.id.trim() === "#_STATE_PREFIX")) {
+    entries.unshift({ id: "#_STATE_PREFIX", expression: "'de.unibi.citec.clf.bonsai.skills.'" });
+  }
+  return entries;
+};
 
 export const buildRustStateParameters = (parameters = []) =>
   (Array.isArray(parameters) ? parameters : [])

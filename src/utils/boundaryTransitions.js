@@ -206,9 +206,9 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
     if (!ports.has(sourceHandle))
       ports.set(sourceHandle, {
         id: sourceHandle,
-        name: String(edge.data?.boundaryImportedRawEvent || sourceHandle),
+        name: String(byId.get(semanticTargetIdOf(edge))?.data?.label || semanticTargetIdOf(edge)),
         rawEvent: String(edge.data?.boundaryImportedRawEvent || sourceHandle),
-        target: edge.target,
+        target: semanticTargetIdOf(edge),
         editorDirectParallelEvent: true,
         sourceNodeId: owner.id,
         transitionHandleId: sourceHandle,
@@ -349,7 +349,7 @@ const rebuildBoundaryTransitionsImpl = (sourceNodes = [], sourceEdges = []) => {
           id: stepExitId,
           name: String(semanticTargetNode.data?.label || semanticTargetNode.id),
           rawEvent: exitLabel,
-          target: edge.target,
+          target: semanticTargetId,
           sourceNodeId: path.sourceId,
           transitionHandleId: path.sourceHandle,
           transitionMembers: [{

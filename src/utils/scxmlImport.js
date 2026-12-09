@@ -162,7 +162,7 @@ const materializeImportedBoundaryTransitions = (allNodes, sourceEdges, handlersB
     if (!boundaryEvents.has(anchor.id)) boundaryEvents.set(anchor.id, new Map());
     boundaryEvents.get(anchor.id).set(exitId, {
       id: exitId,
-      name: label,
+      name: String(allNodes.find((node) => node.id === targetId)?.data?.label || targetId),
       rawEvent: label,
       target: targetId,
       sourceNodeId: logicalSourceNode.id,

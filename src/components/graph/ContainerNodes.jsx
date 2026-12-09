@@ -2,7 +2,7 @@ import { Handle, NodeResizer, Position, useReactFlow, useUpdateNodeInternals } f
 import { useCallback, useEffect } from "react";
 import { FiChevronDown, FiChevronRight, FiPlus } from "react-icons/fi";
 import { ConnectionHandle, IncomingTransitionHandle, NodeTitle, StateActionBadges } from "./NodeChrome";
-import { getCollapsedBoundaryLayout, getContainerExitEvents, resizeParallelLanes } from "../../utils/containerState.js";
+import { getCollapsedBoundaryLayout, getContainerExitDisplayLabel, getContainerExitEvents, resizeParallelLanes } from "../../utils/containerState.js";
 import {
   PARALLEL_BOTTOM_PADDING,
   PARALLEL_HEADER_HEIGHT,
@@ -82,11 +82,12 @@ function CollapsedSlotAnchor({ data }) {
 }
 
 function BoundaryExits({ events, contextId, onOpenTransitionGroup }) {
+  const { getNode } = useReactFlow();
   if (events.length === 0) return null;
   return (
     <div className="compound-frame-exits">
       {events.map((event) => {
-        const label = event.name || event.rawEvent || event.id;
+        const label = getContainerExitDisplayLabel(event, getNode);
         return (
           <div className="compound-frame-exit-item" key={event.id}>
             {/* Internal helper edges arrive at the label; transitions leave at the border. */}
@@ -145,7 +146,7 @@ export function CompoundNode({ id, data = {}, selected = false }) {
   const events = getContainerExitEvents(data, "compound");
   const collapsedLayout = getCollapsedBoundaryLayout(events);
   useContainerHandleLayout(id, events, isCollapsed);
-  const { setNodes, getNodes } = useReactFlow();
+  const { setNodes, getNodes, getNode } = useReactFlow();
   // Never cache intrinsic minimums for the whole selection lifetime: child
   // positions/sizes may change without changing the stable getNodes callback.
   // Let the gesture proceed down to a conservative floor; clamp to the
@@ -237,8 +238,8 @@ export function CompoundNode({ id, data = {}, selected = false }) {
             style={{ top: collapsedLayout.positions.get(event.id) }}
             isConnectableStart={true}
             isConnectableEnd={false}
-            title={`Outgoing transition: ${event.name || event.rawEvent || event.id}`}
-            aria-label={`Outgoing transition: ${event.name || event.rawEvent || event.id}`}
+            title={`Outgoing transition: ${getContainerExitDisplayLabel(event, getNode)}`}
+            aria-label={`Outgoing transition: ${getContainerExitDisplayLabel(event, getNode)}`}
           />
         ))}
     </div>

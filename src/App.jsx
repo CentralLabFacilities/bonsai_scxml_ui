@@ -41,6 +41,14 @@ import { useWorkflowDocument } from "./hooks/document/useWorkflowDocument";
 import { useEditorAnalysis } from "./hooks/graph/useEditorAnalysis";
 import { projectNodeProblemSeverities } from "./utils/editorValidation.js";
 import { useEditorDisplay } from "./hooks/graph/useEditorDisplay";
+import {
+  canonicalConnectionNodeId,
+  canMuteNodeConnections,
+  edgeTouchesMutedConnection,
+  expandMutedConnectionNodeIds,
+  readMutedConnectionIds,
+  writeMutedConnectionIds,
+} from "./utils/editorConnectionVisibility.js";
 import { useSkillLibraryView } from "./hooks/library/useSkillLibraryView";
 import { useNodeDrag } from "./hooks/interaction/useNodeDrag";
 import { useSubStateMachines } from "./hooks/document/useSubStateMachines";
@@ -95,6 +103,7 @@ initApiProxy();
 // Detect if running in Tauri desktop app
 const IS_DESKTOP = isTauri();
 const EMPTY_RUNTIME_CONTAINERS = [];
+const EMPTY_MUTED_NODE_IDS = new Set();
 function AppContent() {
   const { notify } = useFeedback();
   const [isRuntimeCommanderOpen, setIsRuntimeCommanderOpen] = useState(false);
@@ -948,6 +957,51 @@ function AppContent() {
     runtimeTabsRef.current = tabs;
   }, [tabs]);
 
+  // Muting connections is local editor presentation, not an SCXML edit.
+  // Key the preference by document path (rather than the active tab index)
+  // to retain it when a saved workflow is closed and reopened.
+  const connectionVisibilityDocumentKey = String(
+    activeWorkflowTab?.sourcePath || activeWorkflowTab?.filePath || activeTabId || "",
+  );
+  const [mutedConnectionsByDocument, setMutedConnectionsByDocument] = useState({});
+  const mutedCanonicalConnectionIds = useMemo(() => new Set(
+    Object.prototype.hasOwnProperty.call(mutedConnectionsByDocument, connectionVisibilityDocumentKey)
+      ? mutedConnectionsByDocument[connectionVisibilityDocumentKey]
+      : readMutedConnectionIds(connectionVisibilityDocumentKey),
+  ), [mutedConnectionsByDocument, connectionVisibilityDocumentKey]);
+  const mutedConnectionNodeIds = useMemo(
+    () => mutedCanonicalConnectionIds.size
+      ? expandMutedConnectionNodeIds(mutedCanonicalConnectionIds, [...nodes, ...slotNodes])
+      : EMPTY_MUTED_NODE_IDS,
+    [mutedCanonicalConnectionIds, nodes, slotNodes],
+  );
+  const setNodeConnectionVisibility = useCallback((nodeIds, muted) => {
+    const snapshot = getDocumentSnapshot();
+    const byId = new Map([...snapshot.nodes, ...snapshot.slotNodes].map((node) => [node.id, node]));
+    const targets = new Set((Array.isArray(nodeIds) ? nodeIds : [nodeIds])
+      .map((id) => byId.get(id))
+      .filter(canMuteNodeConnections)
+      .map(canonicalConnectionNodeId));
+    if (!targets.size) return;
+    setMutedConnectionsByDocument((previous) => {
+      const current = new Set(Object.prototype.hasOwnProperty.call(previous, connectionVisibilityDocumentKey)
+        ? previous[connectionVisibilityDocumentKey]
+        : readMutedConnectionIds(connectionVisibilityDocumentKey));
+      for (const target of targets) {
+        if (muted === undefined) {
+          if (current.has(target)) current.delete(target);
+          else current.add(target);
+        } else if (muted) current.add(target);
+        else current.delete(target);
+      }
+      return { ...previous, [connectionVisibilityDocumentKey]: [...current] };
+    });
+  }, [connectionVisibilityDocumentKey, getDocumentSnapshot]);
+  useEffect(() => {
+    Object.entries(mutedConnectionsByDocument).forEach(([documentId, ids]) =>
+      writeMutedConnectionIds(documentId, ids));
+  }, [mutedConnectionsByDocument]);
+
   // A replaced/reloaded workflow may reuse edge ids; never retain a hover
   // originating from the previous canvas or its now-unmounted details panel.
   useEffect(() => {
@@ -1125,6 +1179,8 @@ function AppContent() {
     onOpenTransitionGroup: openTransitionGroup,
     handleOpenSubMachine,
     handleToggleContainerCollapse: toggleContainerCollapse,
+    mutedConnectionNodeIds,
+    onToggleConnectionVisibility: (id) => setNodeConnectionVisibility([id]),
     onContainerResizeStart,
     onContainerResizeEnd,
     resizingContainerId,
@@ -1364,6 +1420,7 @@ function AppContent() {
     isDraggingNode: isDraggingNode || Boolean(resizingContainerId),
     draggingNodeId,
     hiddenNodeIds,
+    mutedConnectionNodeIds,
     parallelDropTargetId,
     compoundDropTargetId,
     nodeProblemSeverities,
@@ -1829,6 +1886,8 @@ function AppContent() {
     clearAllEdgeSelection,
     getNodes,
     setCenter,
+    mutedConnectionNodeIds,
+    setNodeConnectionVisibility,
   });
 
   const {
@@ -2895,13 +2954,23 @@ function AppContent() {
   // The selected group lives in inspector state, while its edge is a
   // presentation-only projection. Publish its selected flag to React Flow so
   // Delete acts on the selected group and opens the member-selection dialog.
+  const mutedSemanticEdgeIds = useMemo(() => new Set(
+    edges.filter((edge) => edgeTouchesMutedConnection(edge, mutedConnectionNodeIds)).map((edge) => edge.id),
+  ), [edges, mutedConnectionNodeIds]);
+
   const selectedCanvasTransitionEdges = useMemo(() => {
+    // Final presentation gate: runtime, inspector, selection, and hover must
+    // never bring a muted connection back onto the canvas.
+    const displayEdges = mutedConnectionNodeIds.size
+      ? liveVisibleEdges.filter((edge) =>
+          !edgeTouchesMutedConnection(edge, mutedConnectionNodeIds, mutedSemanticEdgeIds))
+      : liveVisibleEdges;
     const selectedSemanticIds = new Set(edges.filter((edge) =>
       edge.selected && !isBoundaryTransitionFragment(edge) &&
       !edge.data?.editorVisualProjection,
     ).map((edge) => edge.id));
-    if (!selectedSemanticIds.size && !selectedTransitionGroupRequest) return liveVisibleEdges;
-    return liveVisibleEdges.map((edge) => {
+    if (!selectedSemanticIds.size && !selectedTransitionGroupRequest) return displayEdges;
+    return displayEdges.map((edge) => {
       // A Wait -> Compound-border fragment is visually selectable but not an
       // independent transition. Mirror its canonical owner's selection so
       // Delete works on the fragment the user actually clicked.
@@ -2914,7 +2983,7 @@ function AppContent() {
         edge.data.editorGroupTargetId === selectedTransitionGroupRequest.targetId;
       return edge.selected === selected ? edge : { ...edge, selected };
     });
-  }, [liveVisibleEdges, selectedTransitionGroupRequest, edges]);
+  }, [liveVisibleEdges, selectedTransitionGroupRequest, edges, mutedConnectionNodeIds, mutedSemanticEdgeIds]);
 
   const handleTransitionGroupInspect = useCallback((member, focusSection = null) => {
     const edge = edges.find((candidate) => candidate.id === member.edgeId);

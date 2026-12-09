@@ -443,6 +443,7 @@ export const normalizeSlotType = (type) =>
 export const collectInheritedSlotUsages = (parsedNodes, declaredSlots = []) => {
   const usages = [];
   const usageByKey = new Map();
+  const seenSkillAccessesByKey = new Map();
   // Only slots declared as <inheritSlot> by THIS sourced SCXML may be
   // exposed to its parent. A grandchild can inherit a local slot from this
   // document without making that slot an inherited requirement of the parent.
@@ -459,13 +460,11 @@ export const collectInheritedSlotUsages = (parsedNodes, declaredSlots = []) => {
     const nestedPath = Array.isArray(slot?.subMachinePath) ? slot.subMachinePath.filter(Boolean) : [];
     const hierarchyPath = [...subMachinePath, ...nestedPath];
     const resolvedAccess = access || slot?.access || null;
-    const usageKey = [
-      resolvedAccess || "inherit",
-      path,
-      slot?.key || "",
-      slot?.type || "Unknown",
-      hierarchyPath.join("/"),
-    ].join("|");
+    // One inherited XPath is one semantic slot in this SCXML file. Its
+    // different skill keys and nested consumers are references, not separate
+    // handles on the parent sub-SM node. Keep read/write distinct because
+    // React Flow connections have opposite directions.
+    const usageKey = `${resolvedAccess || "inherit"}|${path}`;
 
     let usage = usageByKey.get(usageKey);
     if (!usage) {
@@ -480,7 +479,18 @@ export const collectInheritedSlotUsages = (parsedNodes, declaredSlots = []) => {
         skillAccesses: [],
       };
       usageByKey.set(usageKey, usage);
+      seenSkillAccessesByKey.set(usageKey, new Set());
       usages.push(usage);
+    } else if (!usage.typeConflict && slot?.type && String(slot.type).toLowerCase() !== "unknown") {
+      // All references to one XPath must agree on its type. Do not silently
+      // expose one arbitrarily typed connection when child skill metadata
+      // disagrees; an unresolved type is intentionally not connectable.
+      if (!usage.type || String(usage.type).toLowerCase() === "unknown") {
+        usage.type = slot.type;
+      } else if (normalizeSlotType(usage.type) !== normalizeSlotType(slot.type)) {
+        usage.type = "Unknown";
+        usage.typeConflict = true;
+      }
     }
 
     const concreteSkillAccesses = Array.isArray(slot?.skillAccesses) ? slot.skillAccesses : [];
@@ -497,6 +507,7 @@ export const collectInheritedSlotUsages = (parsedNodes, declaredSlots = []) => {
               {
                 skillNodeId: nodeSkillNodeId || null,
                 skillName: nodeSkillName,
+                key: slot?.key || "",
                 description: slot?.description || "",
               },
             ]
@@ -505,16 +516,22 @@ export const collectInheritedSlotUsages = (parsedNodes, declaredSlots = []) => {
     candidates.forEach((candidate) => {
       const skillNodeId = String(candidate?.skillNodeId || "").trim();
       const skillName = String(candidate?.skillName || "").trim();
+      const skillKey = String(candidate?.key || slot?.key || "").trim();
+      const candidateHierarchy = Array.isArray(candidate?.subMachinePath)
+        ? [...subMachinePath, ...candidate.subMachinePath.filter(Boolean)]
+        : hierarchyPath;
       if (!skillName) return;
 
-      const duplicate = usage.skillAccesses.some(
-        (entry) => entry.skillNodeId === (skillNodeId || null) && entry.skillName === skillName,
-      );
-      if (duplicate) return;
+      const identity = JSON.stringify([skillNodeId || null, skillName, skillKey, candidateHierarchy]);
+      const seenSkillAccesses = seenSkillAccessesByKey.get(usageKey);
+      if (seenSkillAccesses.has(identity)) return;
+      seenSkillAccesses.add(identity);
 
       usage.skillAccesses.push({
         skillNodeId: skillNodeId || null,
         skillName,
+        key: skillKey,
+        subMachinePath: candidateHierarchy,
         description: candidate?.description || slot?.description || "",
       });
       if (!usage.state) usage.state = skillName;

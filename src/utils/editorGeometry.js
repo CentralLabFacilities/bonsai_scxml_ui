@@ -190,14 +190,15 @@ const fitCompoundToChildrenInContext = (context, compoundId) => {
     const expandedWidth = Math.max(Number(savedExpanded.width) || 0, currentSize.width, requiredWidth);
     const expandedHeight = Math.max(Number(savedExpanded.height) || 0, requiredHeight);
 
-    // Keep the compact collapsed footprint on screen in both dimensions,
-    // but remember a large enough expanded size for all children.
+    // A collapsed compound has an explicit, stable visible footprint from
+    // toggleContainerCollapse / boundary-port layout. A generic content fit
+    // (including the one reached after moving the wrapper) may update its
+    // *future expanded* size, but must never resize the collapsed wrapper.
+    // In particular, do not reset its width or grow its height from hidden
+    // descendants during a drag.
+    if (savedExpanded.width === expandedWidth && savedExpanded.height === expandedHeight) return;
     context.replaceNode(compound.id, {
-      ...withNodeDimensions(
-        compound,
-        COLLAPSED_CONTAINER_WIDTH,
-        Math.max(COLLAPSED_CONTAINER_HEIGHT, currentSize.height),
-      ),
+      ...compound,
       data: {
         ...(compound.data || {}),
         expandedContainerSize: {
@@ -692,6 +693,14 @@ export const normalizeContainerAutoExpansion = (allNodes) => {
     // Lane frames and generated lane wrappers are sized from their
     // contents by our container layout. React Flow's automatic parent
     // growth conflicts with manual shrink and even persisted dimensions.
+    // A collapsed Compound is a movable compact wrapper, not a reason to
+    // expand its parent during an ordinary drag. Explicit container layout
+    // remains responsible for legitimate hierarchy/geometry changes.
+    if (node.type === "compound" && node.data?.isCollapsed) {
+      if (node.expandParent === false) return node;
+      changed = true;
+      return { ...node, expandParent: false };
+    }
     if (node.type === "parallelLane" || isAutoParallelLaneCompound(node)) {
       // Removing expandParent alone is insufficient. React Flow's
       // NodeResizer also treats children with extent="parent" as hard

@@ -57,6 +57,9 @@ function useNodeActionForwarders(handlers) {
   const onOpenTransitionGroup = useCallback((...args) => handlersRef.current.onOpenTransitionGroup?.(...args), []);
   const onOpenSubMachine = useCallback((...args) => handlersRef.current.handleOpenSubMachine?.(...args), []);
   const onToggleCollapse = useCallback((...args) => handlersRef.current.handleToggleContainerCollapse?.(...args), []);
+  const onToggleConnectionVisibility = useCallback(
+    (...args) => handlersRef.current.onToggleConnectionVisibility?.(...args), [],
+  );
   const onContainerResizeStart = useCallback((...args) => handlersRef.current.onContainerResizeStart?.(...args), []);
   const onContainerResizeEnd = useCallback((...args) => handlersRef.current.onContainerResizeEnd?.(...args), []);
   return {
@@ -70,6 +73,7 @@ function useNodeActionForwarders(handlers) {
     onOpenTransitionGroup,
     onOpenSubMachine,
     onToggleCollapse,
+    onToggleConnectionVisibility,
     onContainerResizeStart,
     onContainerResizeEnd,
   };
@@ -100,6 +104,8 @@ export function useEditorPresentationGraph({
   onOpenTransitionGroup,
   handleOpenSubMachine,
   handleToggleContainerCollapse,
+  mutedConnectionNodeIds,
+  onToggleConnectionVisibility,
   onContainerResizeStart,
   onContainerResizeEnd,
   resizingContainerId = null,
@@ -140,6 +146,7 @@ export function useEditorPresentationGraph({
     onOpenTransitionGroup: forwardOpenTransitionGroup,
     onOpenSubMachine,
     onToggleCollapse,
+    onToggleConnectionVisibility: forwardToggleConnectionVisibility,
     onContainerResizeStart: forwardResizeStart,
     onContainerResizeEnd: forwardResizeEnd,
   } = useNodeActionForwarders({
@@ -153,6 +160,7 @@ export function useEditorPresentationGraph({
     onOpenTransitionGroup,
     handleOpenSubMachine,
     handleToggleContainerCollapse,
+    onToggleConnectionVisibility,
     onContainerResizeStart,
     onContainerResizeEnd,
   });
@@ -431,6 +439,8 @@ export function useEditorPresentationGraph({
       forwardResizeEnd,
       resizingContainerId,
       hiddenNodeIds,
+      mutedConnectionNodeIds,
+      forwardToggleConnectionVisibility,
       slotConnectionDrag,
     ],
     (injectedNodeSnapshot = { cache: new Map(), nodes: [] }) => {
@@ -439,6 +449,7 @@ export function useEditorPresentationGraph({
 
       const result = displayNodes.map((n) => {
         const hidden = hiddenNodeIds.has(n.id);
+        const connectionsMuted = Boolean(mutedConnectionNodeIds?.has(n.id));
         const transitionOrderInfo = transitionOrderByNodeId.get(n.id) || null;
         const transitionOrderSignature = transitionOrderInfo?.signature || "";
         const outgoingTransitionInfo = outgoingTransitionHandlesByNodeId.get(n.id) || null;
@@ -482,6 +493,7 @@ export function useEditorPresentationGraph({
           cached &&
           cached.sourceNode === n &&
           cached.hidden === hidden &&
+          cached.connectionsMuted === connectionsMuted &&
           cached.forceNoExpandParent === forceNoExpandParent &&
           cached.liftResizeExtent === liftResizeExtent &&
           cached.outgoingTransitionSignature === outgoingTransitionSignature &&
@@ -522,6 +534,8 @@ export function useEditorPresentationGraph({
           onOpenTransitionGroup: forwardOpenTransitionGroup,
           slotConnectionDrag: effectiveSlotConnectionDrag,
           onToggleCollapse,
+          onToggleConnectionVisibility: forwardToggleConnectionVisibility,
+          connectionsMuted,
           onContainerResizeStart: forwardResizeStart,
           onContainerResizeEnd: forwardResizeEnd,
         };
@@ -555,6 +569,7 @@ export function useEditorPresentationGraph({
           ...(n.type === "parallelLane" || liftResizeExtent ? { extent: undefined } : {}),
           hidden,
           data: injectedData,
+          ...(connectionsMuted ? { className: `${n.className || ""} editor-connections-muted`.trim() } : {}),
           ...(visibleHeight > intrinsicHeight
             ? {
                 height: visibleHeight,
@@ -566,6 +581,7 @@ export function useEditorPresentationGraph({
         nextCache.set(n.id, {
           sourceNode: n,
           hidden,
+          connectionsMuted,
           forceNoExpandParent,
           liftResizeExtent,
           outgoingTransitionSignature,
@@ -606,14 +622,16 @@ export function useEditorPresentationGraph({
   const injectedNodes = injectedGraph.nodes;
 
   const injectedSlotGraph = useDerivedGraphSnapshot(
-    [slotNodes, slotConnectionDrag],
+    [slotNodes, slotConnectionDrag, mutedConnectionNodeIds, forwardToggleConnectionVisibility],
     (injectedSlotNodeSnapshot = { cache: new Map(), nodes: [] }) => {
       const previousCache = injectedSlotNodeSnapshot.cache;
       const nextCache = new Map();
 
       const result = slotNodes.map((node) => {
         const cached = previousCache.get(node.id);
-        if (cached?.sourceNode === node && cached?.slotConnectionDrag === slotConnectionDrag) {
+        const connectionsMuted = Boolean(mutedConnectionNodeIds?.has(node.id));
+        if (cached?.sourceNode === node && cached?.slotConnectionDrag === slotConnectionDrag &&
+            cached?.connectionsMuted === connectionsMuted) {
           nextCache.set(node.id, cached);
           return cached.value;
         }
@@ -623,12 +641,16 @@ export function useEditorPresentationGraph({
           data: {
             ...node.data,
             slotConnectionDrag,
+            onToggleConnectionVisibility: forwardToggleConnectionVisibility,
+            connectionsMuted,
           },
+          ...(connectionsMuted ? { className: `${node.className || ""} editor-connections-muted`.trim() } : {}),
         };
 
         nextCache.set(node.id, {
           sourceNode: node,
           slotConnectionDrag,
+          connectionsMuted,
           value,
         });
 

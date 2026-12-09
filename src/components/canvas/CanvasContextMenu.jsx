@@ -127,6 +127,14 @@ export default function CanvasContextMenu({ contextMenu, activeMode, hasGraphCli
         </>
       )}
 
+      {contextMenu.kind === "selection" && contextMenu.visibilityNodeIds?.length > 0 && (
+        <>
+          <button className="context-menu-item" onClick={() => handleSelectAction("hide-connections")}>Hide connections</button>
+          <button className="context-menu-item" onClick={() => handleSelectAction("show-connections")}>Show connections</button>
+          {contextMenu.canWrap && <div className="context-menu-divider" aria-hidden="true" />}
+        </>
+      )}
+
       {contextMenu.kind === "selection" && contextMenu.canWrap && (
         <>
           <button className="context-menu-item" onClick={() => handleSelectAction("copy")}>Copy selection</button>
@@ -138,6 +146,14 @@ export default function CanvasContextMenu({ contextMenu, activeMode, hasGraphCli
 
       {contextMenu.kind === "node" && (
         <>
+          {contextMenu.visibilityNodeIds?.length > 0 && (
+            <button
+              className="context-menu-item"
+              onClick={() => handleSelectAction(contextMenu.connectionsMuted ? "show-connections" : "hide-connections")}
+            >
+              {contextMenu.connectionsMuted ? "Show connections" : "Hide connections"}
+            </button>
+          )}
           {!contextMenu.isStructuralNode && (
             <>
               <button className="context-menu-item" onClick={() => handleSelectAction("open-details")}>

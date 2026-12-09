@@ -1,11 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { MarkerType } from "@xyflow/react";
 import {
-  COMPOUND_PADDING_X,
-  getCompoundChildrenRight,
-  getCompoundExitGutterWidth,
-  getDirectCompoundForNode,
-  getLaneForNode,
   getTransitionTargetHandleForNode,
   isCompoundInitialChildCandidate,
   isNodeInsideContainer,
@@ -186,6 +181,11 @@ export function useTransitionGraph({
       const targetNode = nodes.find((node) => node.id === connection.target);
 
       const boundarySource = getBoundarySourceEvent(sourceNode, connection.sourceHandle, nodes);
+      // Compounds and lanes only present routed child-skill transitions. An
+      // arbitrary handle on their frame must never become e.g. Lane_1.success.
+      if (["compound", "parallelLane", "parallel"].includes(sourceNode?.type) && !boundarySource) {
+        return false;
+      }
       const semanticSourceNode = boundarySource?.logicalSourceNode || sourceNode;
 
       if (
@@ -493,6 +493,9 @@ export function useTransitionGraph({
       const semanticTargetNode = getSemanticTransitionTarget(targetNode, nodes);
 
       const boundarySource = getBoundarySourceEvent(sourceNode, params.sourceHandle, nodes);
+      if (["compound", "parallelLane", "parallel"].includes(sourceNode.type) && !boundarySource) {
+        return;
+      }
       const logicalSourceNode = boundarySource?.logicalSourceNode || sourceNode;
       const logicalSourceId = logicalSourceNode.id;
       const logicalSourceHandle = String(boundarySource?.logicalHandle || params.sourceHandle || "success");
@@ -567,334 +570,9 @@ export function useTransitionGraph({
         return;
       }
 
-      // Container/lane semantics follow the real target. A skill clone
-      // is only a visual endpoint and must not make a transition appear
-      // to enter or leave a state boundary that its original does not.
-      const sourceLane = getLaneForNode(sourceNode, nodes);
-
-      const targetLane = getLaneForNode(semanticTargetNode, nodes);
-
-      const leavesParallel = sourceLane && (!targetLane || targetLane.parentId !== sourceLane.parentId);
-
-      // Never coalesce a newly drawn edge by endpoint equality: an
-      // event can have multiple ordered, conditional transitions to
-      // the same target. Their identities, not their endpoints, differ.
-
-      const sourceCompound = getDirectCompoundForNode(sourceNode, nodes);
-
-      const targetCompound = getDirectCompoundForNode(semanticTargetNode, nodes);
-
-      const leavesCompound = sourceCompound && (!targetCompound || targetCompound.id !== sourceCompound.id);
-
-      if (leavesCompound) {
-        const handleId = params.sourceHandle || "success";
-
-        const baseName = sourceNode.data?.label || sourceNode.data?.fullSkillName || "state";
-
-        const exitLabel = `${baseName}.${handleId}`;
-
-        // Compound exit handles must be unique per child state.
-        // Two children may both expose e.g. a "success" token.
-        const compoundExitId = `${params.source}-${handleId}`;
-
-        const externalEdge = {
-          id: `edge-compound-${params.source}-` + `${handleId}-${params.target}-` + crypto.randomUUID(),
-
-          source: sourceCompound.id,
-          target: params.target,
-
-          sourceHandle: compoundExitId,
-          targetHandle: params.targetHandle,
-
-          label: handleId,
-
-          type: "smartTransition",
-
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-          },
-
-          data: {
-            cond: "",
-            assignments: [],
-            assign: null,
-            compoundOriginalSource: params.source,
-            compoundOriginalSourceHandle: handleId,
-            compoundExitId,
-          },
-        };
-
-        const internalEdge = {
-          id: `edge-internal-compound-${params.source}-` + `${handleId}-${sourceCompound.id}-` + crypto.randomUUID(),
-
-          source: params.source,
-          target: sourceCompound.id,
-          sourceHandle: handleId,
-          targetHandle: `target-${compoundExitId}`,
-          type: "smoothstep",
-          selectable: false,
-          focusable: false,
-
-          style: {
-            strokeDasharray: "4 4",
-            stroke: "#0284c7",
-            strokeWidth: 1.5,
-          },
-
-          data: {
-            compoundInternalEdge: true,
-            compoundExitId,
-          },
-        };
-
-        setEdges((currentEdges) => [...currentEdges, externalEdge, internalEdge]);
-
-        setNodes((currentNodes) => {
-          const childRight = getCompoundChildrenRight(sourceCompound.id, currentNodes);
-
-          return currentNodes.map((node) => {
-            if (node.id !== sourceCompound.id) {
-              return node;
-            }
-
-            const compoundEvents = (node.data?.events || []).filter(
-              (event) => String(event?.id || "") !== "compound-entry",
-            );
-
-            const alreadyExists = compoundEvents.some((event) => String(event.id) === String(compoundExitId));
-
-            const nextEvents = alreadyExists
-              ? compoundEvents
-              : [
-                  ...compoundEvents,
-                  {
-                    id: compoundExitId,
-                    name: exitLabel,
-                    rawEvent: exitLabel,
-                    target: params.target,
-                    sourceNodeId: params.source,
-                    transitionHandleId: handleId,
-                  },
-                ];
-
-            const requiredWidth = childRight + COMPOUND_PADDING_X + getCompoundExitGutterWidth(nextEvents);
-
-            return {
-              ...node,
-              style: {
-                ...node.style,
-                width: Math.max(Number(node.style?.width) || 320, requiredWidth),
-              },
-              data: {
-                ...node.data,
-                events: nextEvents,
-              },
-            };
-          });
-        });
-
-        requestAnimationFrame(() => {
-          updateNodeInternals(sourceCompound.id);
-        });
-
-        const nextEdges = [...edges, externalEdge, internalEdge];
-        const semanticOutgoing = nextEdges.filter(
-          (edge) =>
-            !edge.data?.compoundInternalEdge &&
-            !edge.data?.parallelInternalEdge &&
-            getLogicalEdgeSourceId(edge) === params.source &&
-            String(getLogicalEdgeSourceHandle(edge)) === String(handleId),
-        );
-        if (semanticOutgoing.length > 1) {
-          openConditionDrawer(params.source, handleId, params.target, nextEdges, {
-            edgeId: externalEdge.id,
-            focusSection: "condition",
-          });
-        }
-        void syncTransitionsForSource?.(params.source);
-        return;
-      }
-
-      /*
-       * =========================================================
-       * TRANSITION VERLÄSST PARALLEL
-       * =========================================================
-       */
-      if (leavesParallel) {
-        const handleId = params.sourceHandle || "success";
-
-        /*
-         * Sichtbare äußere Transition:
-         *
-         * Nicht:
-         * State A -> State B
-         *
-         * sondern:
-         * Lane -> State B
-         *
-         * parallelOriginalSource merkt sich,
-         * welcher State eigentlich die Source ist.
-         */
-        const externalEdge = {
-          id: `edge-${params.source}-` + `${handleId}-${params.target}-` + crypto.randomUUID(),
-
-          source: sourceLane.id,
-          target: params.target,
-
-          sourceHandle: handleId,
-          targetHandle: params.targetHandle,
-
-          label: handleId,
-
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-          },
-
-          data: {
-            cond: "",
-            assignments: [],
-            assign: null,
-
-            // Der tatsächliche State bleibt hier gespeichert
-            parallelOriginalSource: params.source,
-          },
-        };
-
-        /*
-         * Interne gestrichelte Verbindung:
-         *
-         * State A -> Lane-Rand
-         */
-        const internalEdge = {
-          id: `edge-internal-${params.source}-` + `${handleId}-${sourceLane.id}-` + crypto.randomUUID(),
-
-          source: params.source,
-          target: sourceLane.id,
-
-          sourceHandle: handleId,
-          targetHandle: `target-${handleId}`,
-
-          type: "smoothstep",
-
-          style: {
-            strokeDasharray: "4 4",
-            stroke: "#0284c7",
-            strokeWidth: 1.5,
-          },
-        };
-
-        setEdges((currentEdges) => [...currentEdges, externalEdge, internalEdge]);
-
-        /*
-         * Die Lane braucht den Event/Handle ebenfalls,
-         * damit die äußere Transition sauber am Rand
-         * angezeigt werden kann.
-         */
-        setNodes((currentNodes) =>
-          currentNodes.map((node) => {
-            /*
-             * Event am ursprünglichen State ergänzen
-             */
-            if (node.id === params.source) {
-              const events = node.data?.events || [];
-
-              const existingEvent = events.find((event) => event.id === handleId);
-
-              if (existingEvent) {
-                return node;
-              }
-
-              return {
-                ...node,
-                data: {
-                  ...node.data,
-                  events: [
-                    ...events,
-                    {
-                      id: handleId,
-
-                      selectedPackage: getSkillPackageName(targetNode?.data?.fullSkillName),
-
-                      selectedSkill: targetNode?.data?.fullSkillName?.split("#")[0] || "",
-
-                      target: params.target,
-
-                      cond: "",
-
-                      assignments: [],
-
-                      assignLocation: "",
-                      assignExpr: "",
-                    },
-                  ],
-                },
-              };
-            }
-
-            /*
-             * Passenden Handle/Event an der Lane erzeugen
-             */
-            if (node.id === sourceLane.id) {
-              const laneEvents = node.data?.events || [];
-
-              const alreadyHasEvent = laneEvents.some((event) => event.id === handleId);
-
-              if (alreadyHasEvent) {
-                return node;
-              }
-
-              const baseName = sourceNode.data?.label || sourceNode.data?.fullSkillName || "state";
-
-              return {
-                ...node,
-                data: {
-                  ...node.data,
-
-                  events: [
-                    ...laneEvents,
-                    {
-                      id: handleId,
-
-                      name: `${baseName}.` + handleId,
-
-                      rawEvent: `${baseName}.` + handleId,
-
-                      target: params.target,
-                    },
-                  ],
-                },
-              };
-            }
-
-            return node;
-          }),
-        );
-
-        requestAnimationFrame(() => {
-          updateNodeInternals(sourceLane.id);
-        });
-
-        /*
-         * Falls mehrere Transitions vom selben Event ausgehen,
-         * Condition Drawer öffnen.
-         */
-        const outgoingFromHandle = [...edges, externalEdge].filter((edge) => {
-          const logicalSource = edge.data?.parallelOriginalSource || edge.source;
-
-          return logicalSource === params.source && edge.sourceHandle === handleId;
-        });
-
-        if (outgoingFromHandle.length >= 2) {
-          openConditionDrawer(params.source, handleId, params.target, [...edges, externalEdge, internalEdge], {
-            edgeId: externalEdge.id,
-            focusSection: "condition",
-          });
-        }
-
-        void syncTransitionsForSource?.(params.source);
-        return;
-      }
-
+      // If no boundary was crossed, this is a normal skill-to-skill edge.
+      // All Compound/Parallel exits are constructed above from the original
+      // skill and exit token; no separate Lane/Compound event source exists.
       /*
        * =========================================================
        * NORMALE TRANSITION

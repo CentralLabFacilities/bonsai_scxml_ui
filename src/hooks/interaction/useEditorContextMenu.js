@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import { isSlotDeletionProtected, isSlotEdge } from "../../utils/editorGraph";
 import { getAbsoluteNodePosition, resizeStateContainerTree } from "../../utils/editorGeometry";
 import { isCloneableEditorNode, isEditorCloneNode } from "../../utils/editorClones";
+import { canMuteNodeConnections } from "../../utils/editorConnectionVisibility.js";
 
 const getContextNodeLabel = (node) => {
   if (!node) return "Node";
@@ -56,6 +57,8 @@ export function useEditorContextMenu({
   getNodes,
   setCenter,
   syncEditorStateAfterCommit,
+  mutedConnectionNodeIds,
+  setNodeConnectionVisibility,
 }) {
   const selectedSlotNodes = useMemo(() => slotNodes.filter((node) => node.selected), [slotNodes]);
 
@@ -157,21 +160,23 @@ export function useEditorContextMenu({
       // React Flow renders a selection overlay above the selected nodes.
       // Its context menu event does NOT reach onNodeContextMenu. Always use
       // the current coherent sibling selection, not an arbitrary first node.
-      const selectedSet = contextSelection?.length ? contextSelection : selectedNodes;
+      const selectedSet = contextSelection?.length ? contextSelection : [...selectedNodes, ...selectedSlotNodes];
+      const visibilitySelection = selectedSet.filter(canMuteNodeConnections);
       const eligibleSelection = selectedSet.length > 1 &&
         selectedSet.length === selectedNodes.length &&
         selectedSet.every((candidate) => selectedNodes.some((selected) => selected.id === candidate.id)) &&
         selectedSet.every((candidate) => candidate.parentId === selectedSet[0].parentId &&
           !["slot", "parallelLane"].includes(candidate.type) &&
           !candidate.data?.autoParallelLaneCompound && !isEditorCloneNode(candidate));
-      if (eligibleSelection && (!clickedNode || clickedNode.selected)) {
+      if ((eligibleSelection || visibilitySelection.length > 1) && (!clickedNode || clickedNode.selected)) {
         setContextMenu({
           kind: "selection",
           x: event.clientX,
           y: event.clientY,
           flowPosition: flowPos,
-          title: `${selectedSet.length} selected states`,
-          canWrap: true,
+          title: `${selectedSet.length} selected nodes`,
+          canWrap: eligibleSelection,
+          visibilityNodeIds: visibilitySelection.map((node) => node.id),
         });
         return;
       }
@@ -254,6 +259,8 @@ export function useEditorContextMenu({
           flowPosition: flowPos,
           nodeId: clickedNode.id,
           nodeType: clickedNode.type,
+          visibilityNodeIds: canMuteNodeConnections(clickedNode) ? [clickedNode.id] : [],
+          connectionsMuted: Boolean(mutedConnectionNodeIds?.has(clickedNode.id)),
           title: getContextNodeLabel(clickedNode),
           isStructuralNode: isStructuralLane || isStructuralHelper,
           addStateTargets,
@@ -302,6 +309,8 @@ export function useEditorContextMenu({
       slotNodes,
       manualSlots,
       getDocumentSnapshot,
+      selectedSlotNodes,
+      mutedConnectionNodeIds,
     ],
   );
 
@@ -310,6 +319,12 @@ export function useEditorContextMenu({
       const hasSelection = selectedNodes.length > 0;
       const contextNodeId = contextMenu?.nodeId || null;
       const contextEdgeId = contextMenu?.edgeId || null;
+
+      if ((type === "hide-connections" || type === "show-connections") && contextMenu?.visibilityNodeIds?.length) {
+        setNodeConnectionVisibility?.(contextMenu.visibilityNodeIds, type === "hide-connections");
+        setContextMenu(null);
+        return;
+      }
 
       if (type === "copy" || type === "paste") {
         if (type === "copy") {
@@ -559,6 +574,7 @@ export function useEditorContextMenu({
       updatePersistentEdgeControlPoints,
       updateGraph,
       syncEditorStateAfterCommit,
+      setNodeConnectionVisibility,
     ],
   );
 
