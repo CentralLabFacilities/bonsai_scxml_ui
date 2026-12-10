@@ -408,8 +408,10 @@
 .editor-connections-eye-toggle {
   position: absolute;
   z-index: 25;
-  top: -13px;
-  right: -9px;
+  /* Keep the eye on the upper-left edge, away from the problem badge at
+     the upper-right and the onentry action badge above the node. */
+  top: 4px;
+  left: -17px;
   display: grid;
   place-items: center;
   height: 23px;
